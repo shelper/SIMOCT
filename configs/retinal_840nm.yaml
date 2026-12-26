@@ -1,0 +1,211 @@
+name: retinal_840nm
+source:
+  center_wavelength_nm: 840.0
+  bandwidth_fwhm_nm: 65.0
+  spectral_shape: gaussian
+  super_gaussian_order: 2.0
+  n_k: 512
+  sampling_domain: lambda_linear
+  rolloff_db_per_mm: 10.0
+  dispersion_beta2_fs2: 300.0
+  dispersion_beta3_fs3: 0.0
+  ref_power_ratio: 10.0
+  balanced_detection: true
+  snr_db: 36.0
+  rin_level: 0.0
+  bandwidth_span_factor: 3.0
+optics:
+  beam_waist_um: 7.5
+  focal_length_mm: null
+  beam_diameter_mm: null
+  focal_depth_um: 240.0
+  surface_z_um: 40.0
+  scan_rate_hz: 70000.0
+  oversampling_ratio: 4.0
+  fov_x_um: 800.0
+  n_alines: 256
+  scan_mode: bscan_doppler
+  n_bscan_repeats: 1
+  inter_bscan_dt_s: 0.005
+  n_y: 1
+  fov_y_um: 500.0
+  flyback_duty_cycle: 0.8
+tissue:
+  grid_shape:
+  - 130
+  - 32
+  - 180
+  voxel_size_um:
+  - 4.0
+  - 8.0
+  - 5.0
+  n_background: 1.336
+  layers:
+  - name: NFL
+    thickness_um: 60.0
+    n_medium: 1.38
+    mu_a_mm_inv: 0.05
+    particle_diameter_um: 1.2
+    particle_n: 1.46
+    number_density_um3: 0.0004
+    mu_s_override_mm_inv: null
+    g_override: null
+  - name: IPL/INL
+    thickness_um: 160.0
+    n_medium: 1.36
+    mu_a_mm_inv: 0.04
+    particle_diameter_um: 1.6
+    particle_n: 1.45
+    number_density_um3: 0.00022
+    mu_s_override_mm_inv: null
+    g_override: null
+  - name: RPE
+    thickness_um: 35.0
+    n_medium: 1.44
+    mu_a_mm_inv: 1.2
+    particle_diameter_um: 1.0
+    particle_n: 1.6
+    number_density_um3: 0.0006
+    mu_s_override_mm_inv: null
+    g_override: null
+  - name: Choroid
+    thickness_um: 260.0
+    n_medium: 1.39
+    mu_a_mm_inv: 0.25
+    particle_diameter_um: 2.0
+    particle_n: 1.5
+    number_density_um3: 0.00025
+    mu_s_override_mm_inv: null
+    g_override: null
+  heterogeneity_level: 0.28
+  heterogeneity_corr_um: 18.0
+  surface_roughness_um: 3.0
+  ri_fluctuation_std: 0.004
+flow:
+  blood_particle_diameter_um: 6.0
+  blood_particle_n: 1.41
+  blood_n_medium: 1.35
+  blood_density_um3: 0.001
+  blood_mu_a_mm_inv: 0.6
+  blood_mu_s_override_mm_inv: 6.5
+  blood_g_override: 0.92
+  wall_mu_s_factor: 1.35
+  diffusion_um2_s: 10.0
+  explicit_vessels:
+  - center_um:
+    - -120.0
+    - 0.0
+    - 125.0
+    length_um: 280.0
+    radius_um: 26.0
+    wall_thickness_um: 4.0
+    doppler_angle_deg: 72.0
+    azimuth_deg: 90.0
+    peak_velocity_mm_s: 10.0
+    profile_power: 2.0
+    pulsatility_amp: 0.0
+    heart_rate_hz: 1.2
+  - center_um:
+    - 150.0
+    - 0.0
+    - 340.0
+    length_um: 280.0
+    radius_um: 34.0
+    wall_thickness_um: 5.0
+    doppler_angle_deg: 108.0
+    azimuth_deg: 90.0
+    peak_velocity_mm_s: 9.0
+    profile_power: 2.0
+    pulsatility_amp: 0.0
+    heart_rate_hz: 1.2
+  stochastic:
+    enabled: false
+    n_vessels: 8
+    location_dist: layered_depth
+    depth_range_um:
+    - 140.0
+    - 580.0
+    depth_mean_um: 320.0
+    depth_std_um: 90.0
+    radius_dist: lognormal
+    radius_mean_um: 28.0
+    radius_std_um: 10.0
+    radius_min_um: 10.0
+    radius_max_um: 75.0
+    orientation_dist: von_mises_fisher
+    doppler_angle_range_deg:
+    - 60.0
+    - 88.0
+    mean_doppler_deg: 75.0
+    mean_azimuth_deg: 45.0
+    vmf_kappa: 4.0
+    velocity_dist: murray_coupled
+    velocity_mean_mm_s: 3.5
+    velocity_std_mm_s: 1.5
+    wall_ratio: 0.15
+    profile_power: 2.0
+  tree:
+    enabled: false
+    root_pos_um:
+    - -350.0
+    - 0.0
+    - 220.0
+    root_dir:
+    - 0.95
+    - 0.15
+    - 0.25
+    root_radius_um: 45.0
+    root_velocity_mm_s: 6.0
+    max_depth: 3
+    branch_length_um: 180.0
+    branch_angle_deg: 30.0
+    tortuosity: 0.15
+    murray_exponent: 3.0
+    wall_ratio: 0.15
+    profile_power: 2.0
+  external:
+    enabled: false
+    kind: centerline_swc
+    path: ''
+    velocity_path: ''
+    scale_um: 1.0
+    default_peak_velocity_mm_s: 4.0
+    wall_ratio: 0.15
+    blood_label: 5
+    wall_label: 4
+    profile_power: 2.0
+motion:
+  enabled: false
+  axial_resp_amp_um: 0.0
+  axial_resp_hz: 0.25
+  axial_cardiac_amp_um: 0.0
+  axial_cardiac_hz: 1.2
+  axial_drift_um_s: 0.0
+  axial_vib_std_um: 0.0
+  lateral_drift_x_um_s: 0.0
+  lateral_drift_y_um_s: 0.0
+  microsaccade_rate_hz: 0.0
+  microsaccade_amp_um: 15.0
+  phase_jitter_std_rad: 0.0
+engine:
+  n_photons_per_aline: 350
+  max_scattering_order: 6
+  n_anchor_wavelengths: 1
+  include_fresnel_interfaces: true
+  separate_ss_ms: false
+  seed: 840
+  n_threads: 0
+  max_static_particles: 120000
+  max_dynamic_particles: 60000
+recon:
+  window: hann
+  zero_pad_factor: 2
+  dispersion_comp_beta2_fs2: 0.0
+  dispersion_comp_beta3_fs3: 0.0
+  flow_method: pim
+  motion_corr: common
+  pim_alpha: 1.0
+  pim_sigma_z: 2.0
+  pim_sigma_x: 8.0
+  pim_lag: 1
+  octa_kernel: 5

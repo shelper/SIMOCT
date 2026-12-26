@@ -1,0 +1,125 @@
+"""Tests for 3D GRF heterogeneity, vascular trees, periodic advection, and .swc/.json/volume import."""
+
+from __future__ import annotations
+
+import json
+import math
+
+import numpy as np
+
+from octsim.config import get_preset
+from octsim.phantom import (
+    BLOOD_LABEL,
+    advance_dynamic_particles,
+    build_phantom,
+    generate_grf_3d,
+    generate_vascular_tree,
+    load_centerline_json,
+    load_centerline_swc,
+)
+
+
+def test_grf_heterogeneity_statistics():
+    rng = np.random.default_rng(7)
+    field = generate_grf_3d((48, 32, 64), (5.0, 5.0, 5.0), 15.0, rng)
+    assert field.shape == (48, 32, 64)
+    assert abs(float(np.mean(field))) < 0.25
+    assert 0.8 < float(np.std(field)) < 1.2
+
+
+def test_periodic_particle_advection_no_pileup():
+    cfg = get_preset("doppler_tilted_vessels")
+    ph = build_phantom(cfg)
+    cloud = ph.scatterers
+    n0 = cloud.dyn_pos0_um.shape[0]
+    assert n0 > 0
+
+    # Advance 5000 steps worth of time (125 ms) — far beyond segment length!
+    pos_late, vel_late = advance_dynamic_particles(cloud, t_s=0.125, diffusion_um2_s=0.0)
+    assert pos_late.shape == (n0, 3)
+    assert np.all(np.isfinite(pos_late))
+    # Every particle must remain inside its segment's axial bounds [0, L]
+    for i in range(n0):
+        sidx = cloud.dyn_seg_idx[i]
+        p0 = cloud.seg_p0_um[sidx]
+        u = cloud.seg_dir[sidx]
+        proj = float(np.dot(pos_late[i] - p0, u))
+        assert -1e-6 <= proj <= cloud.seg_len_um[sidx] + 1e-6
+    # Mean axial position should remain centered near L/2 (no wall pile-up)
+    proj_all = []
+    for i in range(n0):
+        sidx = cloud.dyn_seg_idx[i]
+        proj_all.append(float(np.dot(pos_late[i] - cloud.seg_p0_um[sidx], cloud.seg_dir[sidx])) / cloud.seg_len_um[sidx])
+    assert 0.35 < float(np.mean(proj_all)) < 0.65
+    assert vel_late.shape == (n0, 3)
+
+
+def test_vascular_tree_murray_flow_conservation():
+    cfg = get_preset("vascular_tree_3d_cscan")
+    cfg.flow.tree.tortuosity = 0.0
+    cfg.flow.tree.max_depth = 1
+    rng = np.random.default_rng(11)
+    segs = generate_vascular_tree(cfg.flow.tree, (-400.0, -300.0, 80.0), (400.0, 300.0, 600.0), rng)
+    assert len(segs) == 3  # root + 2 daughters
+    q_root = segs[0].radius_um**2 * segs[0].v_peak_um_s
+    q_l = segs[1].radius_um**2 * segs[1].v_peak_um_s
+    q_r = segs[2].radius_um**2 * segs[2].v_peak_um_s
+    assert abs((q_l + q_r) - q_root) / q_root < 1e-3
+    m = cfg.flow.tree.murray_exponent
+    assert abs((segs[1].radius_um**m + segs[2].radius_um**m) - segs[0].radius_um**m) / (segs[0].radius_um**m) < 1e-3
+
+
+def test_swc_json_and_labeled_volume_importers(tmp_path):
+    # SWC test
+    swc_path = tmp_path / "tree.swc"
+    swc_path.write_text(
+        "# sample vascular tree\n"
+        "1 0 -100 0 250 30 -1\n"
+        "2 0 100 0 300 30 1\n"
+        "3 0 250 80 340 22 2\n",
+        encoding="utf-8",
+    )
+    segs_swc = load_centerline_swc(swc_path, default_peak_velocity_mm_s=5.0)
+    assert len(segs_swc) == 2
+    assert math.isclose(segs_swc[0].radius_um, 30.0)
+    assert segs_swc[0].v_peak_um_s > segs_swc[1].v_peak_um_s
+
+    # JSON test
+    json_path = tmp_path / "tree.json"
+    json_path.write_text(
+        json.dumps(
+            {
+                "segments": [
+                    {"p0": [-100, -50, 200], "p1": [100, 50, 280], "radius": 25.0, "v_mm_s": 6.0},
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    segs_json = load_centerline_json(json_path)
+    assert len(segs_json) == 1
+    assert math.isclose(segs_json[0].v_peak_um_s, 6000.0)
+
+    # Labeled 3D volume test
+    vol = np.zeros((40, 20, 40), dtype=np.uint8)
+    vol[10:35, :, :] = 1
+    vol[18:24, 8:12, 15:25] = 5  # blood
+    vol_path = tmp_path / "phantom.npy"
+    np.save(vol_path, vol)
+
+    vel = np.zeros((3, 40, 20, 40), dtype=np.float32)
+    vel[2, 18:24, 8:12, 15:25] = 3.0  # mm/s downward
+    vel_path = tmp_path / "vel.npy"
+    np.save(vel_path, vel)
+
+    cfg = get_preset("doppler_tilted_vessels")
+    cfg.tissue.grid_shape = (40, 20, 40)
+    cfg.flow.explicit_vessels = []
+    cfg.flow.external.enabled = True
+    cfg.flow.external.kind = "labeled_volume"
+    cfg.flow.external.path = str(vol_path)
+    cfg.flow.external.velocity_path = str(vel_path)
+    ph = build_phantom(cfg)
+    assert ph.shape == (40, 20, 40)
+    assert np.sum(ph.labels == BLOOD_LABEL) == int(np.sum(vol == 5))
+    assert np.max(ph.velocity_um_s[2]) == 3000.0

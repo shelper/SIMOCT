@@ -1,0 +1,207 @@
+"""Physics verification tests for FullWaveMCEngine (coherence, Doppler, MS, motion, dispersion)."""
+
+from __future__ import annotations
+
+import math
+
+import numpy as np
+
+from octsim.config import ExplicitVesselConfig, get_preset
+from octsim.io import run_simulation
+from octsim.phantom import build_phantom
+from octsim.recon import correct_bulk_phase, reconstruct_oct
+
+
+def test_mirror_depth_and_axial_resolution():
+    cfg = get_preset("doppler_tilted_vessels")
+    cfg.source.n_k = 1024
+    cfg.source.snr_db = 120.0
+    cfg.source.sampling_domain = "k_linear"
+    cfg.optics.n_alines = 16
+    cfg.optics.surface_z_um = 150.0
+    cfg.tissue.surface_roughness_um = 0.0
+    cfg.tissue.layers[0].number_density_um3 = 0.0
+    cfg.tissue.layers[1].number_density_um3 = 0.0
+    cfg.flow.explicit_vessels = []
+    cfg.engine.include_fresnel_interfaces = True
+    cfg.engine.max_scattering_order = 1
+    cfg.recon.window = "boxcar"
+    cfg.recon.zero_pad_factor = 4
+
+    res, _ = run_simulation(cfg)
+    aline = np.abs(res.complex_oct[0, :, 8])
+    pk_idx = int(np.argmax(aline))
+    # Surface sits at z_surf = 150 um in air (n_bg = 1.33 -> OPL = 150 * 1.33 = 199.5 um)
+    expected_z = cfg.optics.surface_z_um * cfg.tissue.n_background
+    assert abs(res.z_opl_um[pk_idx] - expected_z) < 5.0
+
+    # Measure FWHM of main coherence lobe
+    half = 0.5 * aline[pk_idx]
+    above = np.where(aline >= half)[0]
+    fwhm_um = float(res.z_opl_um[above[-1]] - res.z_opl_um[above[0]])
+    # Theoretical Gaussian FWHM in air
+    lc_um = cfg.source.axial_resolution_air_um
+    assert 0.7 * lc_um <= fwhm_um <= 1.3 * lc_um
+
+
+def test_tilted_vessel_exact_doppler_phase_and_reversal():
+    cfg = get_preset("doppler_tilted_vessels")
+    cfg.engine.max_scattering_order = 1
+    cfg.engine.include_fresnel_interfaces = False
+    cfg.source.snr_db = 120.0
+    cfg.optics.n_alines = 256
+
+    res_fwd, _ = run_simulation(cfg)
+    gt = res_fwd.ground_truth_for_bscan(0)
+    c_fwd = res_fwd.complex_oct[0]
+    prod_fwd = np.conj(c_fwd[:, :-1]) * c_fwd[:, 1:]
+
+    v1 = gt["vessel_mask"].copy()
+    v1[:, 128:] = False
+    v1_core = v1 & (gt["expected_phase_shift_rad"] < -0.8)
+    assert np.sum(v1_core[:, :-1]) > 20
+
+    true_dphi = float(gt["expected_phase_shift_rad"][v1_core].mean())
+    meas_dphi = float(np.angle(prod_fwd[v1_core[:, :-1]].sum()))
+    assert abs(meas_dphi - true_dphi) / abs(true_dphi) < 0.15
+
+    # Reverse flow sign on vessel 1 and verify measured phase flips sign accurately
+    cfg_rev = cfg.model_copy(deep=True)
+    cfg_rev.flow.explicit_vessels[0].peak_velocity_mm_s = -cfg.flow.explicit_vessels[0].peak_velocity_mm_s
+    res_rev, _ = run_simulation(cfg_rev)
+    c_rev = res_rev.complex_oct[0]
+    prod_rev = np.conj(c_rev[:, :-1]) * c_rev[:, 1:]
+    meas_rev = float(np.angle(prod_rev[v1_core[:, :-1]].sum()))
+    assert meas_rev > 0.0
+    assert abs(meas_rev + meas_dphi) / abs(meas_dphi) < 0.15
+
+
+def test_transverse_vessel_zero_mean_phase_and_decorrelation():
+    cfg = get_preset("doppler_tilted_vessels")
+    cfg.engine.max_scattering_order = 1
+    cfg.engine.include_fresnel_interfaces = False
+    cfg.source.snr_db = 120.0
+    cfg.optics.n_alines = 128
+    cfg.flow.explicit_vessels = [
+        ExplicitVesselConfig(
+            center_um=(0.0, 0.0, 260.0),
+            length_um=300.0,
+            radius_um=45.0,
+            wall_thickness_um=6.0,
+            doppler_angle_deg=90.0,
+            azimuth_deg=90.0,
+            peak_velocity_mm_s=0.0,
+        )
+    ]
+    res_zero, _ = run_simulation(cfg)
+    gt = res_zero.ground_truth_for_bscan(0)
+    m = gt["vessel_mask"][:, :-1]
+    c0 = res_zero.complex_oct[0]
+    r_zero = abs(np.sum(np.conj(c0[:, :-1][m]) * c0[:, 1:][m])) / max(
+        float(np.sum(0.5 * (np.abs(c0[:, :-1][m]) ** 2 + np.abs(c0[:, 1:][m]) ** 2))), 1e-12
+    )
+    assert abs(float(np.angle(np.sum(np.conj(c0[:, :-1][m]) * c0[:, 1:][m])))) < 0.15
+
+    # Fast pure-transverse flow should decorrelate faster than zero flow (lower |R1|/P1)
+    cfg.flow.explicit_vessels[0].peak_velocity_mm_s = 120.0
+    res_fast, _ = run_simulation(cfg)
+    cf = res_fast.complex_oct[0]
+    prod_f = np.conj(cf[:, :-1][m]) * cf[:, 1:][m]
+    r_fast = abs(np.sum(prod_f)) / max(
+        float(np.sum(0.5 * (np.abs(cf[:, :-1][m]) ** 2 + np.abs(cf[:, 1:][m]) ** 2))), 1e-12
+    )
+    assert abs(float(np.angle(np.sum(prod_f)))) < 0.20
+    assert r_fast < r_zero
+
+
+def test_multiple_scattering_nonzero_and_below_ss():
+    cfg = get_preset("doppler_tilted_vessels")
+    cfg.optics.n_alines = 64
+    cfg.engine.n_photons_per_aline = 250
+    cfg.engine.max_scattering_order = 6
+    cfg.engine.separate_ss_ms = True
+    res, _ = run_simulation(cfg)
+    assert res.ss_structure_db is not None
+    assert res.ms_structure_db is not None
+    # MS must contain real non-zero signal in turbid tissue while remaining below SS
+    assert float(np.max(res.ms_structure_db)) > -115.0
+    assert float(np.mean(res.ss_structure_db)) > float(np.mean(res.ms_structure_db))
+
+
+def test_motion_artifact_injection_and_bulk_correction():
+    cfg = get_preset("doppler_tilted_vessels")
+    cfg.optics.n_alines = 256
+    cfg.engine.n_photons_per_aline = 200
+    cfg.engine.max_scattering_order = 1
+    cfg.engine.include_fresnel_interfaces = False
+    cfg.flow.explicit_vessels = []
+    cfg.source.snr_db = 80.0
+    cfg.motion.enabled = True
+    cfg.motion.axial_resp_amp_um = 2.0
+    cfg.motion.axial_resp_hz = 150.0  # creates clear sinusoidal phase ramp over 6.4 ms B-scan
+
+    res, _ = run_simulation(cfg)
+    c_raw = res.complex_oct[0]
+    from octsim.recon.flow import _robust_rotation
+
+    raw_inc = _robust_rotation(c_raw[:, :-1], c_raw[:, 1:])
+    assert float(np.std(raw_inc)) > 0.25
+
+    c_corr, _ = correct_bulk_phase(c_raw, mode="common")
+    corr_inc = _robust_rotation(c_corr[:, :-1], c_corr[:, 1:])
+    assert float(np.median(np.abs(corr_inc))) < 0.05
+    assert float(np.std(corr_inc)) < 0.1 * float(np.std(raw_inc))
+
+
+def test_lambda_linear_resampling_and_dispersion_compensation():
+    cfg = get_preset("doppler_tilted_vessels")
+    cfg.source.sampling_domain = "lambda_linear"
+    cfg.source.n_k = 512
+    cfg.source.snr_db = 120.0
+    cfg.source.dispersion_beta2_fs2 = 2500.0
+    cfg.optics.n_alines = 16
+    cfg.optics.surface_z_um = 150.0
+    cfg.tissue.surface_roughness_um = 0.0
+    cfg.tissue.layers[0].number_density_um3 = 0.0
+    cfg.tissue.layers[1].number_density_um3 = 0.0
+    cfg.flow.explicit_vessels = []
+    cfg.engine.include_fresnel_interfaces = True
+    cfg.engine.max_scattering_order = 1
+
+    res, _ = run_simulation(cfg)
+    uncomp_peak = float(np.max(np.abs(res.complex_oct[0, :, 8])))
+
+    cfg_comp = cfg.recon.model_copy(deep=True)
+    cfg_comp.dispersion_comp_beta2_fs2 = 2500.0
+    cplx_comp, _, _ = reconstruct_oct(res.interferogram[0], cfg.source, cfg_comp)
+    comp_peak = float(np.max(np.abs(cplx_comp[:, 8])))
+    assert comp_peak > uncomp_peak * 1.15
+
+
+def test_simulation_progress_monotonic_and_cancel():
+    import threading
+
+    import pytest
+
+    from octsim.io import SimulationCancelled
+
+    cfg = get_preset("doppler_tilted_vessels")
+    cfg.source.n_k = 128
+    cfg.optics.n_alines = 64
+    cfg.engine.n_photons_per_aline = 64
+    cfg.engine.max_scattering_order = 1
+
+    events: list[tuple[float, str]] = []
+    res, _ = run_simulation(cfg, progress_cb=lambda f, m: events.append((f, m)))
+    assert len(events) >= 5
+    fracs = [f for f, _ in events]
+    assert fracs[0] < 0.2
+    assert any(0.15 < f < 0.95 for f in fracs)
+    assert fracs[-1] == 1.0
+    assert all(a <= b for a, b in zip(fracs, fracs[1:]))
+    assert res.flow_volume is not None
+
+    cancel = threading.Event()
+    cancel.set()
+    with pytest.raises(SimulationCancelled):
+        run_simulation(cfg, cancel_event=cancel)

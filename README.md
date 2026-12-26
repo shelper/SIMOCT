@@ -1,85 +1,114 @@
-### Official implementation of "Monte Carlo-based realistic simulation of optical coherence tomography angiography"
+# SIMOCT (`octsim`)
 
-# Example
-If you want to obtain similar results like those in our paper, please download the examples [here](https://drive.google.com/file/d/17Pwpd4Wvzu0sZblR-NfzYP1sEmP-644f/view?usp=drive_link), and run the lookImage.m in each dictionary.
+**Physics-based pure-Python OCT, Doppler OCT, OCTA, and 3D C-scan synthetic data generator**, refactored from [`OCTA_MC`](legacy/README_original.md) (Mao et al., *Biomed. Opt. Express* **16**(1), 142–158, 2025).
 
-<img src="https://github.com/Jianing-Mao/OCTA_MC/blob/master/example/Bscan.png" width="500px">
-<img src="https://github.com/Jianing-Mao/OCTA_MC/blob/master/example/Bscan2.png" width="500px">
-<img src="https://github.com/Jianing-Mao/OCTA_MC/blob/master/example/qocta.png" width="500px">
+The original MATLAB + ANSI C implementation is preserved intact under [`legacy/`](legacy/).
 
-## Get Started
-The code is builded in MATLAB R2020a and ANSI C. Please install the [MatScat](https://ww2.mathworks.cn/matlabcentral/fileexchange/36831-matscat) in your MATLAB.
+## Key Features
 
-## Begin Monte Carlo simulation
-### Step I: prepare the parameters
+- **Unified Particle-Fixed Full-Wave Monte Carlo Engine (`Numba` parallel)**:
+  - **Pass 1 — Ballistic coherent single-scattering (SS)**: deterministic particle-fixed scatterer accumulation along the 3D Gaussian confocal beam with smooth radial interaction kernels, Beer-Lambert attenuation (vessel shadowing), Fresnel refractive-index interface reflections, and exact continuous intra-B-scan particle advection (`r(t_a)`).
+  - **Pass 2 — Free-path multiple-scattering (MS)**: true `s = -ln(u)/μ_s` Monte Carlo random walk using Two-Term Gegenbauer (TT) scattering phase functions fitted to exact Mie theory (`miepython` JIT) with solid-angle-weighted confocal next-event estimation (NEE).
+  - **Exact optical phase physics**: accumulates `exp(-1j * k * OPL)` in `float64` (fixing the legacy C code's `-i * sqrt(1 - cos^2)` phase-folding bug), yielding true Doppler phase shifts matching `-4π n v_z Δt / λ₀` to within ~1–3% in vessel cores.
+  - **Fast CPU execution**: O(1) CSR voxel-to-particle spatial hashing + adaptive dynamic chunking + stratified low-discrepancy Gaussian pupil launch (`<1 s` warm run for a 256-A-line × 400-photon B-scan on a 6-core CPU).
+- **Rich Configurable OCT & Vascular Physics**:
+  - Light source: `λ₀`, FWHM bandwidth `Δλ`, spectral shape (`gaussian`, `super_gaussian`, `lorentzian`), `N_k`, `k_linear` (SS-OCT) or `lambda_linear` (SD-OCT), sensitivity roll-off, chromatic dispersion (`β₂`, `β₃`), balanced/unbalanced detection, shot/RIN/thermal noise.
+  - Beam & scanning: beam waist `w₀` (or objective `f`, `D`), focal depth, scanning rate `f_A`, oversampling ratio `OS`, `bscan_doppler`, `bm_scan_octa`, and `cscan_3d` modes.
+  - Turbid heterogeneous tissue: multi-layer stack with 3D correlated Gaussian Random Field (GRF) heterogeneity, surface roughness, and RI fluctuations.
+  - Vascular geometry: explicit tilted vessels, stochastic populations (location/radius/3D Von Mises-Fisher orientation/Murray-coupled velocity distributions), procedural **3D Murray's-law branching vascular trees**, and external **`.swc` / `.json` centerline trees** or **labeled 3D volumes** (`.npy`, `.npz`, `.h5`, optional `.tif`/`.nii.gz`).
+  - Motion artifacts: respiratory, cardiac, axial/lateral drift, vibration, Poisson microsaccades, and SS-OCT k-clock phase jitter.
+- **Standalone PySide6 + pyqtgraph Desktop Workbench (`octsim-gui`) — Synced Quad-View**:
+  - Single resizable **2×2 Quad-View** with collapsible parameter sidebar and global **Signal Type Sync** (`Intensity (dB)`, `Phase (rad)`, `Doppler / Flow`, `Ground Truth`):
+    - **A-Scan**: dropdown for `Intensity (dB)`, `Interferogram I(k)`, `Phase (rad)`, `Doppler / Flow`, `Ground Truth`.
+    - **B-Scan (X–Z)**: dropdown for `Intensity (dB)`, `Phase (rad)`, `Doppler / Flow`, `Ground Truth`, `Interferogram I(k, x)`, `SS / MS Intensity (dB)`, `Phantom Labels`.
+    - **C-Scan (X–Y)**: signal dropdown + `Depth Section (z)` / `MIP (Slab)` / `AIP (Slab)` selector with adjustable slab thickness.
+    - **3D View**: interactive Numba-raymarched 3D viewer (left-drag orbit, wheel zoom, double-click reset — no OpenGL required) with `3D MIP`, `3D Alpha`, and `3D Ortho-Slices` modes.
+  - Linked `(x, y, z)` crosshairs across all 4 views + real end-to-end progress bar (phantom build → MC chunks → OCT reconstruction → GT extraction → flow volume) running cleanly off the UI thread with instant cancellation.
+- **Self-Describing Standard Outputs**: Exports standard HDF5 (`.h5`) and `.npz` datasets with raw interferograms, reconstructed complex OCT, structure (dB), optional SS/MS components, pixel-aligned ground truth, motion trajectories, and full JSON config provenance — readable by any downstream tool.
 
-Run [TT_para_gen.m](https://github.com/Jianing-Mao/OCTA_MC/blob/master/TT_para_gen.m) to generate the wavelength-dependent parameters for TT scattering phase functions.
+## Installation
 
-After this, you can get text files: _parameter_#.txt_ in dictionary [parameters](https://github.com/Jianing-Mao/OCTA_MC/tree/master/parameters), # is the diameter of the particle.
+Requires Python 3.11 or 3.12 (recommended via [`uv`](https://docs.astral.sh/uv/)):
 
-Run [mus_gen.m](https://github.com/Jianing-Mao/OCTA_MC/blob/master/mus_gen.m) to generate the wavelength-dependent scattering coefficients and efficient particle radii for static and dynamic media.
-
-After this, you can get .mat files: _us\_#\_1300.mat_ and _r\_#.mat_ in dictionary [parameters](https://github.com/Jianing-Mao/OCTA_MC/tree/master/parameters), # is the diameter of the particle.
-
-Run [GenTissue.m](https://github.com/Jianing-Mao/OCTA_MC/blob/master/GenTissue.m) to generate the simulation setting at all wavelengths.
-
-After this, you can get _M_ _H.mci files and one _T.bin file in dictionary [settings](https://github.com/Jianing-Mao/OCTA_MC/tree/master/settings).
-
-Run [Gen_particles.m](https://github.com/Jianing-Mao/OCTA_MC/blob/master/Gen_particles.m) to generate the random positions of the particles and the flows.
-
-After this, you can get N+1 .bin file: _data_static_particles.bin_, _data_dynamic_particles_init.bin_, _data_dynamic_particles\_*.bin_ in dictionary [particles](https://github.com/Jianing-Mao/OCTA_MC/tree/master/particles), * in [2, N], N is the number of bscans for OCTA;
-
-### Step II: run the Monte Carlo
-
-Compile the [fullwaveMC_Bscan_OCTA.c](https://github.com/Jianing-Mao/OCTA_MC/blob/master/fullwaveMC_Bscan_OCTA.c)
-```sh
-gcc fullwaveMC_Bscan_OCTA.c -lm -o test
+```bash
+uv venv --python 3.12 .venv
+uv pip install --python .venv/bin/python -e ".[gui,dev]"
 ```
 
-Run the generated file with two arguments: (1) arg1: the index of the detectors; (2) arg2: the number of Bscans:
-```sh
-./test 256 4
-```
-You can generate a Bscan by running the simulation of all of the detector in parallel:
-```sh
-./test 1 4
-./test 2 4
-...
-```
-### Step III: show the results
+Optional TIFF/NIfTI 3D volume import support:
 
-Run [lookImage.m](https://github.com/Jianing-Mao/OCTA_MC/blob/master/lookImage.m) to show the OCT, OCTA and quantitative OCTA results.
-
-**Make sure the parameters (wavelength, diameter, RI, number density, Bscan_number...) between the "Params settings START" and "Params settings DONE" are the same in every .m files.**
-
-# To be implemented
-* Integrate all codes into a calling function (now we need to carefully check the parameters of the generation, running, and viewing codes to make sure that all the parameters are the same.)
-* Heterogeneous medium
-* Mesh-based phantom model
-* ...
-
-# Acknowledgement
-The codes are built on [MatScat](https://ww2.mathworks.cn/matlabcentral/fileexchange/36831-matscat), open-source codes in [OMLC](https://omlc.org/software/mc/) and [OCT_MC](https://github.com/RMTariant/OCT_MC). We sincerely appreciate the authors for sharing their codes. If you also want to try a more classical (such as using pencil beams and random sampling step sizes) but still a full-spectrum simulation, please refer to [fullwaveOCT code](https://github.com/Jianing-Mao/fullwaveOCT) and [paper](https://opg.optica.org/boe/fulltext.cfm?uri=boe-14-9-4644&id=536404)
-
-# Citation
-If you use this code in your own research, please cite the following papers:
-
-```
-@article{Mao:25,
-author = {Jianing Mao and Hang Su and Ping Xue and Yuye Ling},
-journal = {Biomed. Opt. Express},
-keywords = {Biomedical imaging; Dynamic light scattering; Imaging techniques; Optical coherence tomography; Speckle imaging; Speckle patterns},
-number = {1},
-pages = {142--158},
-publisher = {Optica Publishing Group},
-title = {Monte Carlo-based realistic simulation of optical coherence tomography angiography},
-volume = {16},
-month = {Jan},
-year = {2025},
-url = {https://opg.optica.org/boe/abstract.cfm?URI=boe-16-1-142},
-doi = {10.1364/BOE.540916},
-}
+```bash
+uv pip install --python .venv/bin/python -e ".[gui,io,dev]"
 ```
 
-# Contact
-If you have any questions or any comments about the simulation, please do not hesitate to contact [jianing.mao@sjtu.edu.cn](jianing.mao@sjtu.edu.cn)
+## Quick Start
+
+### Launch the GUI Workbench
+
+```bash
+.venv/bin/octsim-gui
+# or:
+.venv/bin/octsim gui
+```
+
+### Run from CLI
+
+```bash
+# List built-in presets
+.venv/bin/octsim presets
+
+# Run a preset and export self-describing HDF5
+.venv/bin/octsim run --preset doppler_tilted_vessels -o doppler.h5
+
+# Run a custom YAML config
+.venv/bin/octsim run configs/vascular_tree_3d_cscan.yaml -o tree_3d.h5
+```
+
+### Python API
+
+```python
+from octsim.config import get_preset
+from octsim.io import run_simulation, save_dataset_h5
+
+cfg = get_preset("doppler_tilted_vessels")
+result, phantom = run_simulation(cfg)
+save_dataset_h5(result, "doppler_bscan.h5")
+```
+
+## HDF5 Dataset Schema (`octsim-v1`)
+
+| Path | Shape | Dtype | Description |
+|---|---|---|---|
+| `interferogram` | `(N_b, N_k, N_x)` | `float32` | Raw detected spectral interferogram `I(k, x)` |
+| `complex_oct` | `(N_b, N_z, N_x)` | `complex64` | Reconstructed complex depth-resolved OCT field |
+| `structure_db` | `(N_b, N_z, N_x)` | `float32` | Log-magnitude OCT structure (99.8th pct = 0 dB) |
+| `ss_structure_db`, `ms_structure_db` | `(N_b, N_z, N_x)` | `float32` | Optional SS / MS decomposition (shared reference) |
+| `flow_preview` | `(N_b, N_z, N_x)` | `float32` | Default flow preview computed with `config.recon` |
+| `axes/z_opl_um`, `x_um`, `y_um`, `k_rad_um`, `lambda_um`, `t_s` | 1D / 2D | `float64` | Physical coordinate axes and exact A-line timestamps |
+| `gt/tissue_labels` | `(N_b, N_z, N_x)` | `uint8` | OPL-aligned tissue labels (`0`=bg, `200`=wall, `201`=blood) |
+| `gt/vessel_mask` | `(N_b, N_z, N_x)` | `bool` | Blood lumen mask |
+| `gt/velocity_mm_s` | `(N_b, 3, N_z, N_x)` | `float32` | Ground-truth `(vx, vy, vz)` in mm/s |
+| `gt/speed_mm_s` | `(N_b, N_z, N_x)` | `float32` | Ground-truth total speed `|v|` in mm/s |
+| `gt/doppler_angle_deg` | `(N_b, N_z, N_x)` | `float32` | Polar Doppler angle relative to beam (`+z`) |
+| `gt/expected_dphi_rad` | `(N_b, N_z, N_x)` | `float32` | Analytical `-4π n v_z Δt / λ₀` per adjacent A-line |
+| `gt/motion_{dx,dy,dz}_um`, `gt/phase_jitter_rad` | `(N_b, N_x)` | `float64` | Injected bulk motion and clock jitter ground truth |
+
+Full simulation parameters are stored in root attribute `config_json`.
+
+## Built-in Presets (`configs/`)
+
+- `doppler_tilted_vessels` — oversampled Doppler B-scan with opposing tilted laminar vessels + transverse control vessel.
+- `stochastic_microvasculature` — `lambda_linear` SD-OCT dermis with random depth/size/orientation vessels (VMF + Murray-coupled velocities).
+- `vascular_tree_3d_cscan` — 3D Murray's-law branching vascular tree with C-scan volume acquisition and microsaccade/cardiac/respiratory motion artifacts.
+- `bm_scan_octa` — repeated B-scan OCTA acquisition comparable to legacy `OCTA_MC`.
+- `retinal_840nm` — high-resolution 840 nm layered retinal phantom with dispersion mismatch.
+
+## Running Tests
+
+```bash
+QT_QPA_PLATFORM=offscreen .venv/bin/pytest -v
+```
+
+## Citation
+
+If you build upon the particle-fixed Monte Carlo methodology originating in `OCTA_MC`, please also cite the original paper in [`legacy/README_original.md`](legacy/README_original.md): Mao et al., *Biomed. Opt. Express* **16**(1), 142–158 (2025).
