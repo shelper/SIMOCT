@@ -17,12 +17,12 @@ The original MATLAB + ANSI C implementation is preserved intact under [`legacy/`
   - Turbid heterogeneous tissue: multi-layer stack with 3D correlated Gaussian Random Field (GRF) heterogeneity, surface roughness, and RI fluctuations.
   - Vascular geometry: explicit tilted vessels, stochastic populations (location/radius/3D Von Mises-Fisher orientation/Murray-coupled velocity distributions), procedural **3D Murray's-law branching vascular trees**, and external **`.swc` / `.json` centerline trees** or **labeled 3D volumes** (`.npy`, `.npz`, `.h5`, optional `.tif`/`.nii.gz`).
   - Motion artifacts: respiratory, cardiac, axial/lateral drift, vibration, Poisson microsaccades, and SS-OCT k-clock phase jitter.
-- **Standalone PySide6 + pyqtgraph Desktop Workbench (`octsim-gui`) — Synced Quad-View**:
-  - Single resizable **2×2 Quad-View** with collapsible parameter sidebar and global **Signal Type Sync** (`Intensity (dB)`, `Phase (rad)`, `Doppler / Flow`, `Ground Truth`):
-    - **A-Scan**: dropdown for `Intensity (dB)`, `Interferogram I(k)`, `Phase (rad)`, `Doppler / Flow`, `Ground Truth`.
-    - **B-Scan (X–Z)**: dropdown for `Intensity (dB)`, `Phase (rad)`, `Doppler / Flow`, `Ground Truth`, `Interferogram I(k, x)`, `SS / MS Intensity (dB)`, `Phantom Labels`.
-    - **C-Scan (X–Y)**: signal dropdown + `Depth Section (z)` / `MIP (Slab)` / `AIP (Slab)` selector with adjustable slab thickness.
-    - **3D View**: interactive Numba-raymarched 3D viewer (left-drag orbit, wheel zoom, double-click reset — no OpenGL required) with `3D MIP`, `3D Alpha`, and `3D Ortho-Slices` modes.
+- **Standalone PySide6 + pyqtgraph + PyVista Desktop Workbench (`octsim-gui`) — Maximizable Synced Quad-View**:
+  - Single resizable **2×2 Quad-View** with collapsible parameter sidebar (`☰ Params`), **per-quadrant Maximize / Restore (`⛶` / `❐`, header double-click, or `Esc`)**, and global **Signal Type Sync** (`Intensity (dB)`, `Phase (rad)`, `Doppler / Flow`, `Structure + Flow Overlay`, `Ground Truth`):
+    - **A-Scan**: dropdown for `Intensity (dB)`, `Interferogram I(k)`, `Phase (rad)`, `Doppler / Flow`, `Structure + Flow Overlay`, `Ground Truth`.
+    - **B-Scan (X–Z)**: dropdown for `Intensity (dB)`, `Phase (rad)`, `Doppler / Flow`, `Structure + Flow Overlay`, `Ground Truth`, `Interferogram I(k, x)`, `SS / MS Intensity (dB)`, `Phantom Labels`.
+    - **C-Scan (X–Y)**: signal dropdown + `Depth Section (z)` / `MIP (Slab)` / `AIP (Slab)` selector with adjustable slab thickness. When `N_y = 1`, shows the 3D phantom with the simulated B-scan's `Y` line highlighted.
+    - **3D View (PyVista / VTK)**: classical ThorImage/Cirrus-style OCT 3D cube visualization with interactive rotate/zoom/pan, camera presets (`Iso`, `Top`, `Front`, `Side`, `Reset`), `Cube / Physical` aspect toggle, modes (`Cube Cutaway`, `Ortho Planes (A/B/C)`, `3D MIP`, `3D Composite`), plane overlay & opacity controls, vertical A-scan beam indicator, embedded simulated B-scan plane inside the 3D phantom when `N_y = 1`, and dedicated color-coded **A (X), B (Y), C (Z) slice sliders** synced bidirectionally with all other views.
   - Linked `(x, y, z)` crosshairs across all 4 views + real end-to-end progress bar (phantom build → MC chunks → OCT reconstruction → GT extraction → flow volume) running cleanly off the UI thread with instant cancellation.
 - **Self-Describing Standard Outputs**: Exports standard HDF5 (`.h5`) and `.npz` datasets with raw interferograms, reconstructed complex OCT, structure (dB), optional SS/MS components, pixel-aligned ground truth, motion trajectories, and full JSON config provenance — readable by any downstream tool.
 

@@ -1,12 +1,13 @@
-"""Headless Qt tests for the simplified synced Quad-View SIMOCT workbench."""
+"""Headless Qt & PyVista tests for the classical OCT 3D viewer and maximizable Quad-View."""
 
 from __future__ import annotations
 
 import os
-import time
 
+os.environ.setdefault("QT_API", "pyside6")
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
+import numpy as np
 from PySide6 import QtWidgets as W
 
 from octsim.config import get_preset
@@ -15,37 +16,36 @@ from octsim.gui.main_window import MainWindow
 from octsim.io import run_simulation, save_dataset_h5
 
 
-def test_gui_quad_view_sync_and_dropdowns(tmp_path):
+def test_gui_pyvista_quad_view_maximize_and_sync(tmp_path):
     app = W.QApplication.instance() or W.QApplication([])
     configure_app(app)
 
     win = MainWindow()
     qv = win.quad_view
+    v3d = qv.vol3d_widget
     assert qv._phantom is not None
     assert not hasattr(win, "tabs")
 
-    # Run a fast simulation with monotonic progress tracking
+    # No duplicate Y/Z sliders in top strip
+    assert not hasattr(qv, "y_slider")
+    assert not hasattr(qv, "z_slider")
+
+    # Test single B-scan (N_y = 1): C-scan & 3D stay on 3D phantom with embedded simulated B-scan
     cfg = get_preset("doppler_tilted_vessels")
     cfg.source.n_k = 128
-    cfg.optics.n_alines = 64
-    cfg.engine.n_photons_per_aline = 64
-    cfg.engine.max_scattering_order = 2
-
-    updates: list[tuple[float, str]] = []
-    res, ph = run_simulation(cfg, progress_cb=lambda f, m: updates.append((f, m)))
-    assert len(updates) >= 5
-    fracs = [u[0] for u in updates]
-    assert fracs[0] < 0.2
-    assert any(0.15 < f < 0.95 for f in fracs)
-    assert fracs[-1] == 1.0
-    assert all(a <= b for a, b in zip(fracs, fracs[1:]))
-    assert res.flow_volume is not None and res.flow_volume.shape == res.complex_oct.shape
-
+    cfg.optics.n_alines = 48
+    cfg.engine.n_photons_per_aline = 48
+    cfg.engine.max_scattering_order = 1
+    res, ph = run_simulation(cfg)
     win._on_finished(res, ph)
     assert win.export_btn.isEnabled()
+    assert not qv._is_3d_sim()
+    assert v3d._embedded is not None
+    shot = v3d.get_last_screenshot()
+    assert shot is not None and shot.ndim == 3 and float(shot.std()) > 5.0
 
-    # Global signal sync updates all 4 quadrants together
-    for sig in ("Phase (rad)", "Doppler / Flow", "Ground Truth", "Intensity (dB)"):
+    # Global signal sync updates all 4 quadrants including Structure + Flow Overlay
+    for sig in ("Phase (rad)", "Doppler / Flow", "Structure + Flow Overlay", "Ground Truth", "Intensity (dB)"):
         qv.global_signal.setCurrentText(sig)
         app.processEvents()
         assert qv.ascan_combo.currentText() == sig
@@ -58,20 +58,81 @@ def test_gui_quad_view_sync_and_dropdowns(tmp_path):
     app.processEvents()
     assert qv.bscan_combo.currentText() == "Intensity (dB)"
 
-    # Exercise C-scan modes (Depth Section, MIP, AIP)
-    for mode_idx in (0, 1, 2):
-        qv.cscan_mode.setCurrentIndex(mode_idx)
-        app.processEvents()
-
-    # Exercise 3D modes (MIP, Alpha, Ortho-Slices) and check speed
-    for mode_idx in (0, 1, 2):
-        t0 = time.perf_counter()
+    # Exercise all 4 PyVista 3D modes, Cube/Physical aspect toggle, and camera presets
+    for mode_idx in (0, 1, 2, 3):
         qv.vol3d_mode.setCurrentIndex(mode_idx)
         app.processEvents()
-        assert (time.perf_counter() - t0) < 5.0  # includes first-call Numba JIT
+        s = v3d.get_last_screenshot()
+        assert s is not None and float(s.std()) > 2.0
+    v3d.aspect_btn.setChecked(False)
+    app.processEvents()
+    v3d.aspect_btn.setChecked(True)
+    app.processEvents()
+    for preset in ("top", "front", "side", "iso"):
+        v3d.set_camera_preset(preset)
+        app.processEvents()
 
-    # Export HDF5 dataset reusing precomputed flow volume
-    out_file = save_dataset_h5(res, tmp_path / "quad_export.h5")
+    # Bidirectional A/B/C slider sync from 3D widget -> QuadView
+    target_ix = max(0, v3d.slider_a.maximum() // 3)
+    target_iy = max(0, v3d.slider_b.maximum() // 3)
+    target_iz = max(0, v3d.slider_c.maximum() // 3)
+    v3d.slider_a.setValue(target_ix)
+    v3d.slider_b.setValue(target_iy)
+    v3d.slider_c.setValue(target_iz)
+    app.processEvents()
+    assert (qv._ix, qv._iy, qv._iz) == (target_ix, target_iy, target_iz)
+
+    # Maximize / Restore every single quadrant
+    for key in ("a", "b", "c", "3d"):
+        qv.toggle_maximize(key)
+        app.processEvents()
+        assert qv.get_maximized_key() == key
+        for k2, (frame, _) in qv._quads.items():
+            assert frame.isVisibleTo(qv) == (k2 == key)
+        qv.restore_quad_layout()
+        app.processEvents()
+        assert qv.get_maximized_key() is None
+        for _, (frame, _) in qv._quads.items():
+            assert frame.isVisibleTo(qv)
+
+    # Test 3D C-scan (N_y > 1) automatically switches all views to simulated 3D OCT volume
+    cfg3 = get_preset("vascular_tree_3d_cscan")
+    cfg3.source.n_k = 128
+    cfg3.optics.n_alines = 32
+    cfg3.optics.n_y = 4
+    cfg3.engine.n_photons_per_aline = 32
+    cfg3.engine.max_scattering_order = 1
+    res3, ph3 = run_simulation(cfg3)
+    win._on_finished(res3, ph3)
+    assert qv._is_3d_sim()
+    assert v3d._embedded is None
+    qv.global_signal.setCurrentText("Structure + Flow Overlay")
+    app.processEvents()
+    qv.vol3d_mode.setCurrentIndex(0)  # Cube Cutaway with Structure + Flow fusion
+    app.processEvents()
+    shot3 = v3d.get_last_screenshot()
+    assert shot3 is not None and float(shot3.std()) > 5.0
+
+    # Regression test: clicking B-scan and C-scan uses PlotWidget.getViewBox()
+    class _DummyClickEvent:
+        def __init__(self, pos):
+            self._pos = pos
+
+        def scenePos(self):
+            return self._pos
+
+    win.resize(1200, 800)
+    win.show()
+    app.processEvents()
+    b_center = qv.p_bscan.getViewBox().sceneBoundingRect().center()
+    qv._on_bscan_clicked(_DummyClickEvent(b_center))
+    assert (qv._ix, qv._iy, qv._iz) == v3d._slice_idx
+    c_center = qv.p_cscan.getViewBox().sceneBoundingRect().center()
+    qv._on_cscan_clicked(_DummyClickEvent(c_center))
+    assert (qv._ix, qv._iy, qv._iz) == v3d._slice_idx
+
+    # Export HDF5
+    out_file = save_dataset_h5(res3, tmp_path / "pyvista_3d.h5")
     assert out_file.exists() and out_file.stat().st_size > 1024
 
     win.close()

@@ -102,3 +102,55 @@ def tissue_label_lut() -> np.ndarray:
     lut[200] = [235, 185, 92]  # vessel wall
     lut[201] = [225, 65, 65]   # blood lumen
     return lut
+
+
+def compose_structure_flow_rgba(
+    struct_db: np.ndarray,
+    flow: np.ndarray,
+    *,
+    is_octa: bool = False,
+    db_range: tuple[float, float] = (-55.0, 0.0),
+    flow_vmax: float | None = None,
+    flow_thresh_frac: float = 0.18,
+    struct_floor_db: float = -45.0,
+) -> np.ndarray:
+    """Fuse grayscale OCT structure (dB) with thresholded colored Doppler/OCTA flow into uint8 RGBA."""
+    s = np.asarray(struct_db, dtype=np.float32)
+    f = np.asarray(flow, dtype=np.float32)
+    lo, hi = float(db_range[0]), float(db_range[1])
+    span = max(hi - lo, 1e-6)
+    s_norm = np.clip((np.nan_to_num(s, nan=lo) - lo) / span, 0.0, 1.0)
+    gray = (s_norm * 255.0).astype(np.float32)
+
+    out_rgb = np.stack([gray, gray, gray], axis=-1)
+
+    if is_octa:
+        vmax = float(flow_vmax) if flow_vmax is not None else 1.0
+        vmax = max(vmax, 1e-6)
+        f_clean = np.clip(np.nan_to_num(f, nan=0.0), 0.0, vmax)
+        f_mag = f_clean / vmax
+        lut = hot_lut(256).astype(np.float32)
+        idx = np.clip((f_mag * 255.0).astype(np.int32), 0, 255)
+        f_rgb = lut[idx]
+    else:
+        if flow_vmax is None:
+            p99 = float(np.percentile(np.abs(np.nan_to_num(f, nan=0.0)), 99.5)) if f.size else 1.0
+            vmax = max(p99, 0.25)
+        else:
+            vmax = max(float(flow_vmax), 1e-6)
+        f_clean = np.clip(np.nan_to_num(f, nan=0.0), -vmax, vmax)
+        f_mag = np.abs(f_clean) / vmax
+        lut = diverging_doppler_lut(256).astype(np.float32)
+        idx = np.clip((((f_clean / vmax) * 0.5 + 0.5) * 255.0).astype(np.int32), 0, 255)
+        f_rgb = lut[idx]
+
+    # Smooth ramp above threshold gated by structural SNR floor
+    ramp = np.clip((f_mag - flow_thresh_frac) / max(1.0 - flow_thresh_frac, 1e-6), 0.0, 1.0)
+    alpha = np.where(s > struct_floor_db, 0.88 * (ramp ** 0.65), 0.0)
+    alpha = np.where(f_mag > flow_thresh_frac, alpha, 0.0)[..., None]
+
+    blended = out_rgb * (1.0 - alpha) + f_rgb * alpha
+    rgba = np.empty((*s.shape, 4), dtype=np.uint8)
+    rgba[..., :3] = np.clip(blended, 0.0, 255.0).astype(np.uint8)
+    rgba[..., 3] = 255
+    return rgba

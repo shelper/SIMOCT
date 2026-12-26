@@ -305,5 +305,6 @@ class MainWindow(W.QMainWindow):
 
     def closeEvent(self, event) -> None:
         self._cancel.set()
+        self.quad_view.cleanup()
         self._executor.shutdown(wait=False, cancel_futures=True)
         super().closeEvent(event)

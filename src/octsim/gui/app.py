@@ -1,8 +1,21 @@
-"""Application setup and launcher for the octsim PySide6 + pyqtgraph GUI."""
+"""Application setup and launcher for the SIMOCT PySide6 + pyqtgraph + PyVista GUI."""
 
 from __future__ import annotations
 
+import os
 import sys
+
+# Ensure qtpy/pyvistaqt bind to PySide6 before any Qt or VTK imports
+os.environ.setdefault("QT_API", "pyside6")
+
+# On Linux Wayland sessions, run Qt via XWayland so VTK's QVTKRenderWindowInteractor renders reliably
+if (
+    sys.platform == "linux"
+    and os.environ.get("WAYLAND_DISPLAY")
+    and os.environ.get("DISPLAY")
+    and "QT_QPA_PLATFORM" not in os.environ
+):
+    os.environ["QT_QPA_PLATFORM"] = "xcb"
 
 import pyqtgraph as pg
 from PySide6 import QtWidgets as W
@@ -12,7 +25,7 @@ from octsim.gui.main_window import MainWindow
 
 
 def configure_app(app: W.QApplication) -> None:
-    app.setApplicationName("octsim")
+    app.setApplicationName("SIMOCT")
     app.setStyle("Fusion")
     palette = QPalette()
     colors = {
