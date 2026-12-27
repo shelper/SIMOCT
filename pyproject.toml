@@ -17,6 +17,8 @@ dependencies = [
     "pydantic>=2.7",
     "pyyaml>=6.0",
     "h5py>=3.10",
+    "grpcio>=1.68,<2",
+    "protobuf>=5,<8",
 ]
 
 [project.optional-dependencies]
@@ -31,16 +33,40 @@ io = [
     "tifffile>=2024.1",
     "nibabel>=5.2",
 ]
+all = [
+    "octsim[gui,io]",
+]
+
+[dependency-groups]
 dev = [
     "pytest>=8.0",
+    "ruff>=0.9",
+    "grpcio-tools>=1.68,<2",
 ]
 
 [project.scripts]
 octsim = "octsim.cli.main:main"
 octsim-gui = "octsim.gui.app:main"
 
+[tool.uv]
+default-groups = ["dev"]
+
 [tool.hatch.build.targets.wheel]
 packages = ["src/octsim"]
+
+[tool.ruff]
+target-version = "py312"
+line-length = 120
+src = ["src", "tests"]
+extend-exclude = ["src/octsim/recon/providers/_pimlab_proto", "legacy"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM"]
+ignore = [
+    "E501",   # allow long docstring/label lines where clearer
+    "B008",   # pydantic Field() defaults
+    "SIM108", # allow readable if/else blocks over cramped ternaries
+]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
