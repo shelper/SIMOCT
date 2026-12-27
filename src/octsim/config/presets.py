@@ -126,10 +126,6 @@ def preset_doppler_tilted_vessels() -> SimulationConfig:
             zero_pad_factor=2,
             flow_method="pim",
             motion_corr="common",
-            pim_alpha=1.0,
-            pim_sigma_z=2.0,
-            pim_sigma_x=8.0,
-            pim_lag=1,
         ),
     )
 
@@ -340,7 +336,7 @@ def preset_bm_scan_octa() -> SimulationConfig:
             separate_ss_ms=True,
             seed=101,
         ),
-        recon=ReconConfig(flow_method="octa", octa_kernel=5, motion_corr="common"),
+        recon=ReconConfig(flow_method="decorrelation", motion_corr="common"),
     )
 
 

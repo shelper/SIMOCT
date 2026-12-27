@@ -183,10 +183,9 @@ recon:
   zero_pad_factor: 2
   dispersion_comp_beta2_fs2: 0.0
   dispersion_comp_beta3_fs3: 0.0
-  flow_method: octa
+  provider: pimlab_grpc
+  provider_endpoint: 127.0.0.1:50051
+  provider_timeout_s: 60.0
+  flow_method: decorrelation
   motion_corr: common
-  pim_alpha: 1.0
-  pim_sigma_z: 2.0
-  pim_sigma_x: 8.0
-  pim_lag: 1
-  octa_kernel: 5
+  algorithm_params: {}
