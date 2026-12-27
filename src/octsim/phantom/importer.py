@@ -5,7 +5,6 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-import h5py
 import numpy as np
 
 from octsim.config.schema import ExternalModelConfig
@@ -41,7 +40,7 @@ def load_centerline_swc(
     # Scale flow velocity with radius relative to root/max radius (Murray's law: v ~ R)
     max_r = max(r for _, r, _ in nodes.values())
     segments: list[VesselSegment] = []
-    for nid, (pos, r, parent) in nodes.items():
+    for pos, r, parent in nodes.values():
         if parent == -1 or parent not in nodes:
             continue
         p_pos, p_r, _ = nodes[parent]
@@ -108,7 +107,7 @@ def load_centerline_json(
     if not nodes:
         return []
     max_r = max(r for _, r, _, _ in nodes.values())
-    for nid, (pos, r, parent, v_opt) in nodes.items():
+    for pos, r, parent, v_opt in nodes.values():
         if parent == -1 or parent not in nodes:
             continue
         p_pos, p_r, _, _ = nodes[parent]
@@ -138,6 +137,8 @@ def _load_array(path: Path) -> np.ndarray:
         key = "labels" if "labels" in data else ("velocity" if "velocity" in data else data.files[0])
         return data[key]
     if suffix.endswith(".h5") or suffix.endswith(".hdf5"):
+        import h5py
+
         with h5py.File(path, "r") as f:
             for key in ("labels", "volume", "velocity", "gt/tissue_labels"):
                 if key in f:

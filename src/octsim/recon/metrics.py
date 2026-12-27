@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import numpy as np
-from scipy.stats import rankdata, spearmanr
 
 
 def roc_auc_binary(scores: np.ndarray, labels: np.ndarray) -> float:
     """Exact Mann-Whitney U ROC AUC with tie handling (no scikit-learn dependency)."""
+    from scipy.stats import rankdata
+
     y = np.asarray(labels, dtype=bool).ravel()
     s = np.asarray(scores, dtype=np.float64).ravel()
     valid = np.isfinite(s)
@@ -50,6 +51,8 @@ def evaluate_flow_metrics(
         cnr = float("nan")
 
     if v_vals.size >= 5:
+        from scipy.stats import spearmanr
+
         rho_speed = float(spearmanr(mag_score[vessel], speed[vessel]).statistic)
     else:
         rho_speed = float("nan")
