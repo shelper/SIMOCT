@@ -1,0 +1,148 @@
+syntax = "proto3";
+
+package octlab.v1;
+
+// OCTLAB Decoupled Reconstruction Service.
+// All structured metadata, array layouts, and algorithm specifications follow the canonical
+// Draft 2020-12 JSON Schema returned by GetSchema (schemas/octlab_protocol.schema.json),
+// decoupling clients completely from server Python source code while transferring large
+// 2D/3D OCT arrays as zero-copy raw little-endian C-contiguous binary buffers.
+service ReconstructionService {
+  // Fetch the canonical JSON Schema defining all wire structures, array layouts, and algorithm params.
+  rpc GetSchema(GetSchemaRequest) returns (GetSchemaResponse);
+
+  // Server health, version, and active session counts (JSON conforming to $defs/HealthInfo).
+  rpc Health(HealthRequest) returns (HealthResponse);
+
+  // Return all registered single-B-scan and multi-B-scan BM-scan OCTA algorithms ($defs/AlgorithmCatalog).
+  rpc ListAlgorithms(ListAlgorithmsRequest) returns (ListAlgorithmsResponse);
+
+  // Upload and preprocess a B-scan once into a server-side LRU session.
+  rpc CreateSession(CreateSessionRequest) returns (CreateSessionResponse);
+
+  // Release a cached session early.
+  rpc DeleteSession(DeleteSessionRequest) returns (DeleteSessionResponse);
+
+  // Unary reconstruction from session_id, inline BinaryTensor, or optional server_path.
+  rpc Reconstruct(ReconstructRequest) returns (ReconstructResponse);
+
+  // Server-streaming reconstruction with live JSON progress updates and per-algorithm TensorResults.
+  rpc ReconstructStream(ReconstructRequest) returns (stream ReconstructEvent);
+
+  // Bidirectional streaming RPC for 3D C-scans (repeat_b=1) and repeated BM-scan OCTA (repeat_b>=2).
+  rpc ReconstructVolume(stream VolumeChunk) returns (stream VolumeEvent);
+}
+
+// Raw little-endian, C-contiguous binary tensor paired with its JSON ArrayLayout descriptor
+// ($defs/ArrayLayout: {"dtype", "shape", "order": "C", "byteorder": "<", "nbytes"}).
+message BinaryTensor {
+  string layout_json = 1;
+  bytes data = 2;
+}
+
+// Reconstructed 2D map paired with JSON metadata ($defs/AlgorithmResultMeta).
+message TensorResult {
+  string meta_json = 1;
+  BinaryTensor tensor = 2;
+}
+
+message GetSchemaRequest {}
+
+message GetSchemaResponse {
+  string schema_version = 1;
+  string protocol_schema_json = 2;    // Draft 2020-12 schema for all wire envelopes & ArrayLayout
+  string algorithms_schema_json = 3;  // Dynamically generated JSON Schema for each algorithm's params
+}
+
+message HealthRequest {}
+
+message HealthResponse {
+  string health_json = 1;             // conforms to $defs/HealthInfo
+}
+
+message ListAlgorithmsRequest {}
+
+message ListAlgorithmsResponse {
+  string catalog_json = 1;            // conforms to $defs/AlgorithmCatalog
+}
+
+message CreateSessionRequest {
+  oneof source {
+    BinaryTensor data = 1;
+    string server_path = 2;
+  }
+  string spec_json = 3;               // conforms to $defs/DataSpec
+  bool include_structure = 4;
+}
+
+message CreateSessionResponse {
+  string session_id = 1;
+  string meta_json = 2;               // conforms to $defs/FieldMeta
+  TensorResult structure = 3;         // populated if include_structure=true
+}
+
+message DeleteSessionRequest {
+  string session_id = 1;
+}
+
+message DeleteSessionResponse {
+  bool deleted = 1;
+}
+
+message ReconstructRequest {
+  oneof input {
+    string session_id = 1;
+    BinaryTensor data = 2;
+    string server_path = 3;
+  }
+  string spec_json = 4;               // conforms to $defs/DataSpec (used with data or server_path)
+  string request_json = 5;            // conforms to $defs/ReconstructRequestMeta
+}
+
+message ReconstructResponse {
+  string meta_json = 1;               // conforms to $defs/FieldMeta
+  repeated TensorResult results = 2;
+  int32 total_elapsed_ms = 3;
+}
+
+message ReconstructEvent {
+  oneof payload {
+    string meta_json = 1;             // conforms to $defs/FieldMeta
+    string progress_json = 2;         // conforms to $defs/ProgressUpdate
+    TensorResult result = 3;
+    int32 total_elapsed_ms = 4;
+  }
+}
+
+message VolumeFrame {
+  int32 y_index = 1;
+  int32 repeat_index = 2;
+  BinaryTensor data = 3;
+}
+
+message VolumeChunk {
+  oneof payload {
+    string header_json = 1;           // first chunk: conforms to $defs/VolumeHeaderSpec
+    VolumeFrame frame = 2;            // subsequent chunks: raw 2D B-scan frames
+  }
+}
+
+message VolumeSliceResult {
+  int32 y_index = 1;
+  string slice_meta_json = 2;         // conforms to $defs/VolumeSliceMeta
+  repeated TensorResult results = 3;
+}
+
+message VolumeEnfaceResult {
+  string enface_meta_json = 1;        // conforms to $defs/VolumeEnfaceMeta
+  repeated TensorResult maps = 2;
+}
+
+message VolumeEvent {
+  oneof payload {
+    string progress_json = 1;         // conforms to $defs/ProgressUpdate
+    VolumeSliceResult slice = 2;
+    VolumeEnfaceResult enface = 3;
+    int32 total_elapsed_ms = 4;
+  }
+}

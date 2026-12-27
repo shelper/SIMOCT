@@ -1,0 +1,205 @@
+syntax = "proto3";
+
+package pimlab.v1;
+
+// PIMLAB Doppler OCT Reconstruction Service.
+// Supports both stateless one-shot calls (inline NdArray + DataSpec) and stateful
+// interactive visualization sessions (upload B-scan once, reconstruct many times).
+service ReconstructionService {
+  // Check server readiness, version, and active session counts.
+  rpc Health(HealthRequest) returns (HealthResponse);
+
+  // Return all registered algorithms and full typed parameter metadata so remote
+  // visualization clients can discover capabilities and build dynamic UI controls.
+  rpc ListAlgorithms(ListAlgorithmsRequest) returns (ListAlgorithmsResponse);
+
+  // Upload and preprocess a B-scan once, returning a session_id backed by an LRU Lab cache.
+  rpc CreateSession(CreateSessionRequest) returns (CreateSessionResponse);
+
+  // Release a cached session early to free server memory.
+  rpc DeleteSession(DeleteSessionRequest) returns (DeleteSessionResponse);
+
+  // Unary reconstruction: pass either session_id or inline data + spec, and one or more algorithms.
+  rpc Reconstruct(ReconstructRequest) returns (ReconstructResponse);
+
+  // Streaming reconstruction: emits live progress events and streams each AlgorithmResult
+  // as soon as it finishes, supporting client-side cancellation.
+  rpc ReconstructStream(ReconstructRequest) returns (stream ReconstructEvent);
+}
+
+enum DType {
+  DTYPE_UNSPECIFIED = 0;
+  FLOAT32 = 1;
+  FLOAT64 = 2;
+  COMPLEX64 = 3;
+  COMPLEX128 = 4;
+  INT16 = 5;
+  UINT16 = 6;
+  INT32 = 7;
+  UINT32 = 8;
+}
+
+// Raw little-endian, C-contiguous (row-major) 2D array buffer.
+message NdArray {
+  DType dtype = 1;
+  repeated int64 shape = 2;  // [rows, cols]
+  bytes data = 3;            // raw little-endian bytes
+}
+
+// Data acquisition / slicing / FFT / decimation specifications matching dataio.Source.reconstruct.
+// Unset optional fields fall back automatically to PIMLAB defaults for the input shape and dtype.
+message DataSpec {
+  string name = 1;           // optional human-readable dataset label
+  string key = 2;            // optional variable name when loading from server-local file (.mat/.h5/.npz)
+  string domain = 3;         // "auto" (default), "field" (complex), "ifft" (real spectrum), or "fft"
+  bool transpose = 4;        // transpose input 2D matrix before cropping/FFT
+  optional int32 x0 = 5;     // first A-line index
+  optional int32 n = 6;      // number of A-lines before stride decimation
+  optional int32 fft = 7;    // axial FFT length (when domain is "ifft" or "fft")
+  optional int32 z0 = 8;     // first depth row after axial transform
+  optional int32 nz = 9;     // number of depth rows
+  optional int32 stride = 10;  // lateral decimation stride (1..16)
+  optional int32 offset = 11;  // stride phase offset (0..stride-1)
+  optional int32 step = 12;    // output column sampling step (1..32)
+  optional bool normalize = 13; // divide complex field by mean(|x|) (default true)
+  bool example = 14;         // mark as built-in center.npy coordinate frame
+}
+
+message AlgorithmSpec {
+  string alg = 1;            // registered algorithm id (e.g. "dls_pim", "pim_cnn", "uni_pim_cnn")
+  string params_json = 2;    // optional JSON object overriding algorithm parameters
+  string tag = 3;            // optional caller-defined label echoed in AlgorithmResult
+}
+
+message FieldMeta {
+  string name = 1;
+  int32 lines = 2;           // retained A-lines after decimation
+  int32 width = 3;           // output map width (columns)
+  int32 height = 4;          // output map height (depth rows)
+  int32 x0 = 5;
+  int32 z0 = 6;
+  int32 stride = 7;
+  int32 offset = 8;
+  int32 step = 9;
+  int32 dx = 10;             // stride * step
+  double norm = 11;          // amplitude normalization scale applied
+  repeated int32 core = 12;  // [x0, z0, x1, z1] recommended interior evaluation box
+  string load_json = 13;     // full resolved load specification as JSON
+}
+
+message QualityMetrics {
+  int32 n_regions = 1;
+  double auc = 2;
+  double coverage = 3;
+  double background = 4;
+  double target = 5;
+}
+
+message AlgorithmResult {
+  string alg = 1;
+  string label = 2;
+  string tag = 3;
+  NdArray values = 4;          // float32 [height, width] reconstructed map
+  string unit = 5;             // e.g. "response", "magnitude", "0–1", "rad / line", "dB"
+  bool signed_values = 6;      // true -> diverging colormap (blue/red); false -> sequential (heat/gray)
+  float suggested_vmin = 7;
+  float suggested_vmax = 8;
+  int32 elapsed_ms = 9;
+  bool cached = 10;
+  string config_json = 11;     // full cleaned algorithm configuration as JSON
+  QualityMetrics metrics = 12; // populated when compute_metrics=true and regions exist
+  string error = 13;           // non-empty if this single algorithm failed (when continue_on_error=true)
+}
+
+message HealthRequest {}
+
+message HealthResponse {
+  string status = 1;
+  string version = 2;
+  int32 algorithm_count = 3;
+  int32 active_sessions = 4;
+  int32 max_sessions = 5;
+}
+
+message ListAlgorithmsRequest {}
+
+message ParameterInfo {
+  string key = 1;
+  string label = 2;
+  string kind = 3;             // "choice", "bool", "int", "float", "bank"
+  string default_json = 4;
+  optional double min_val = 5;
+  optional double max_val = 6;
+  optional double step_val = 7;
+  map<string, string> choices = 8;
+  string tip = 9;
+}
+
+message AlgorithmInfo {
+  string id = 1;
+  string label = 2;
+  string description = 3;
+  repeated ParameterInfo parameters = 4;
+  string defaults_json = 5;
+}
+
+message ListAlgorithmsResponse {
+  repeated AlgorithmInfo algorithms = 1;
+}
+
+message CreateSessionRequest {
+  oneof source {
+    NdArray data = 1;          // raw 2D complex field or real spectral interferogram
+    string server_path = 2;    // optional path on server (or "example" for center.npy)
+  }
+  DataSpec spec = 3;
+  bool include_structure = 4;  // also compute and return OCT Structure map immediately
+}
+
+message CreateSessionResponse {
+  string session_id = 1;
+  FieldMeta meta = 2;
+  AlgorithmResult structure = 3; // populated if include_structure=true
+}
+
+message DeleteSessionRequest {
+  string session_id = 1;
+}
+
+message DeleteSessionResponse {
+  bool deleted = 1;
+}
+
+message ReconstructRequest {
+  oneof input {
+    string session_id = 1;     // reuse preprocessed session from CreateSession
+    NdArray data = 2;          // inline 2D complex field or real spectral interferogram
+    string server_path = 3;    // optional path on server (or "example" for center.npy)
+  }
+  DataSpec spec = 4;           // used with inline data or server_path
+  repeated AlgorithmSpec algorithms = 5;
+  bool compute_metrics = 6;    // evaluate automatic candidate ROI quality metrics
+  bool continue_on_error = 7;  // return per-algorithm errors instead of failing whole RPC
+}
+
+message ReconstructResponse {
+  FieldMeta meta = 1;
+  repeated AlgorithmResult results = 2;
+  int32 total_elapsed_ms = 3;
+}
+
+message ProgressUpdate {
+  string alg = 1;
+  string tag = 2;
+  float fraction = 3;          // 0.0 .. 1.0
+  string message = 4;
+}
+
+message ReconstructEvent {
+  oneof payload {
+    FieldMeta meta = 1;
+    ProgressUpdate progress = 2;
+    AlgorithmResult result = 3;
+    int32 total_elapsed_ms = 4;
+  }
+}

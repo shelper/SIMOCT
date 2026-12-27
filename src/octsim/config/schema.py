@@ -18,7 +18,7 @@ from __future__ import annotations
 
 import math
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, model_validator
@@ -32,8 +32,8 @@ OrientationDist = Literal["fixed", "uniform_range", "von_mises_fisher", "isotrop
 VelocityDist = Literal["fixed", "uniform", "lognormal", "murray_coupled"]
 ExternalModelKind = Literal["centerline_swc", "centerline_json", "labeled_volume"]
 WindowType = Literal["hann", "hamming", "blackman", "boxcar"]
-FlowMethod = Literal["pim", "dls_pim", "psm", "octa"]
-MotionCorrMode = Literal["off", "common", "guard"]
+FlowMethod = str
+MotionCorrMode = Literal["raw", "off", "common", "guard"]
 
 
 class SourceConfig(BaseModel):
@@ -362,14 +362,20 @@ class EngineConfig(BaseModel):
 
 
 class ReconConfig(BaseModel):
-    """Built-in OCT reconstruction and flow preview parameters."""
+    """OCT FFT reconstruction and external flow reconstruction provider settings."""
+
+    model_config = ConfigDict(extra="ignore")
 
     window: WindowType = "hann"
     zero_pad_factor: int = Field(2, ge=1, le=8)
     dispersion_comp_beta2_fs2: float = 0.0
     dispersion_comp_beta3_fs3: float = 0.0
-    flow_method: FlowMethod = "pim"
-    motion_corr: MotionCorrMode = "off"
+    provider: str = "pimlab_grpc"
+    provider_endpoint: str = "127.0.0.1:50051"
+    provider_timeout_s: float = Field(60.0, gt=0.0, le=600.0)
+    flow_method: str = "dls_pim"
+    motion_corr: MotionCorrMode = "common"
+    algorithm_params: dict[str, Any] = Field(default_factory=dict)
     pim_alpha: float = Field(1.0, gt=0.0, le=4.0)
     pim_sigma_z: float = Field(2.0, ge=0.0, le=32.0)
     pim_sigma_x: float = Field(8.0, ge=0.0, le=128.0)
