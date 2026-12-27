@@ -1,4 +1,4 @@
-# SIMOCT (`octsim`)
+# octsim
 
 **Physics-based pure-Python OCT, Doppler OCT, OCTA, and 3D C-scan synthetic data generator**, refactored from [`OCTA_MC`](legacy/README_original.md) (Mao et al., *Biomed. Opt. Express* **16**(1), 142–158, 2025).
 
@@ -7,38 +7,56 @@ The original MATLAB + ANSI C implementation is preserved intact under [`legacy/`
 ## Key Features
 
 - **Unified Particle-Fixed Full-Wave Monte Carlo Engine (`Numba` parallel)**:
-  - **Pass 1 — Ballistic coherent single-scattering (SS)**: deterministic particle-fixed scatterer accumulation along the 3D Gaussian confocal beam with smooth radial interaction kernels, Beer-Lambert attenuation (vessel shadowing), Fresnel refractive-index interface reflections, and exact continuous intra-B-scan particle advection (`r(t_a)`).
+  - **Pass 1 — Ballistic coherent single-scattering (SS)**: analytical 2D Gaussian-beam confocal PSF accumulation along the 3D tissue volume with per-column optical path length and Beer-Lambert attenuation (vessel shadowing), Fresnel refractive-index interface reflections, and continuous intra-B-scan particle advection (`r(t_a)`).
   - **Pass 2 — Free-path multiple-scattering (MS)**: true `s = -ln(u)/μ_s` Monte Carlo random walk using Two-Term Gegenbauer (TT) scattering phase functions fitted to exact Mie theory (`miepython` JIT) with solid-angle-weighted confocal next-event estimation (NEE).
   - **Exact optical phase physics**: accumulates `exp(-1j * k * OPL)` in `float64` (fixing the legacy C code's `-i * sqrt(1 - cos^2)` phase-folding bug), yielding true Doppler phase shifts matching `-4π n v_z Δt / λ₀` to within ~1–3% in vessel cores.
-  - **Fast CPU execution**: O(1) CSR voxel-to-particle spatial hashing + adaptive dynamic chunking + stratified low-discrepancy Gaussian pupil launch (`<1 s` warm run for a 256-A-line × 400-photon B-scan on a 6-core CPU).
+  - **Fast CPU execution**: O(1) CSR voxel-to-particle spatial hashing, adaptive dynamic chunking, and stratified low-discrepancy Gaussian pupil launch.
 - **Rich Configurable OCT & Vascular Physics**:
   - Light source: `λ₀`, FWHM bandwidth `Δλ`, spectral shape (`gaussian`, `super_gaussian`, `lorentzian`), `N_k`, `k_linear` (SS-OCT) or `lambda_linear` (SD-OCT), sensitivity roll-off, chromatic dispersion (`β₂`, `β₃`), balanced/unbalanced detection, shot/RIN/thermal noise.
-  - Beam & scanning: beam waist `w₀` (or objective `f`, `D`), focal depth, scanning rate `f_A`, oversampling ratio `OS`, `bscan_doppler`, `bm_scan_octa`, and `cscan_3d` modes.
-  - Turbid heterogeneous tissue: multi-layer stack with 3D correlated Gaussian Random Field (GRF) heterogeneity, surface roughness, and RI fluctuations.
-  - Vascular geometry: explicit tilted vessels, stochastic populations (location/radius/3D Von Mises-Fisher orientation/Murray-coupled velocity distributions), procedural **3D Murray's-law branching vascular trees**, and external **`.swc` / `.json` centerline trees** or **labeled 3D volumes** (`.npy`, `.npz`, `.h5`, optional `.tif`/`.nii.gz`).
+  - Beam & scanning: beam waist `w₀` (or objective `f`, `D`), focal depth, scanning rate `f_A`, oversampling ratio `OS`, `bscan_doppler`, `bm_scan_octa`, and `cscan_3d` modes (default 3D presets generate 16-frame C-scans with distinct B-scans along Y).
+  - Turbid heterogeneous tissue: multi-layer stack with dense Poisson tissue scatterers, 3D correlated Gaussian Random Field (GRF) heterogeneity, surface roughness, and RI fluctuations.
+  - Vascular geometry: explicit tilted vessels, non-overlapping stochastic populations (location/radius/3D Von Mises-Fisher orientation/Murray-coupled velocity distributions), non-overlapping procedural **3D Murray's-law branching vascular trees**, and external **`.swc` / `.json` centerline trees** or **labeled 3D volumes** (`.npy`, `.npz`, `.h5`, optional `.tif`/`.nii.gz`).
   - Motion artifacts: respiratory, cardiac, axial/lateral drift, vibration, Poisson microsaccades, and SS-OCT k-clock phase jitter.
-- **Standalone PySide6 + pyqtgraph + PyVista Desktop Workbench (`octsim-gui`) — Maximizable Synced Quad-View**:
-  - Single resizable **2×2 Quad-View** with collapsible parameter sidebar (`☰ Params`), **per-quadrant Maximize / Restore (`⛶` / `❐`, header double-click, or `Esc`)**, and global **Signal Type Sync** (`Intensity (dB)`, `Phase (rad)`, `Doppler / Flow`, `Structure + Flow Overlay`, `Ground Truth`):
-    - **A-Scan**: dropdown for `Intensity (dB)`, `Interferogram I(k)`, `Phase (rad)`, `Doppler / Flow`, `Structure + Flow Overlay`, `Ground Truth`.
-    - **B-Scan (X–Z)**: dropdown for `Intensity (dB)`, `Phase (rad)`, `Doppler / Flow`, `Structure + Flow Overlay`, `Ground Truth`, `Interferogram I(k, x)`, `SS / MS Intensity (dB)`, `Phantom Labels`.
-    - **C-Scan (X–Y)**: signal dropdown + `Depth Section (z)` / `MIP (Slab)` / `AIP (Slab)` selector with adjustable slab thickness. When `N_y = 1`, shows the 3D phantom with the simulated B-scan's `Y` line highlighted.
-    - **3D View (PyVista / VTK)**: classical ThorImage/Cirrus-style OCT 3D cube visualization with interactive rotate/zoom/pan, camera presets (`Iso`, `Top`, `Front`, `Side`, `Reset`), `Cube / Physical` aspect toggle, modes (`Cube Cutaway`, `Ortho Planes (A/B/C)`, `3D MIP`, `3D Composite`), plane overlay & opacity controls, vertical A-scan beam indicator, embedded simulated B-scan plane inside the 3D phantom when `N_y = 1`, and dedicated color-coded **A (X), B (Y), C (Z) slice sliders** synced bidirectionally with all other views.
-  - Linked `(x, y, z)` crosshairs across all 4 views + real end-to-end progress bar (phantom build → MC chunks → OCT reconstruction → GT extraction → flow volume) running cleanly off the UI thread with instant cancellation.
-- **Self-Describing Standard Outputs**: Exports standard HDF5 (`.h5`) and `.npz` datasets with raw interferograms, reconstructed complex OCT, structure (dB), optional SS/MS components, pixel-aligned ground truth, motion trajectories, and full JSON config provenance — readable by any downstream tool.
+- **Standalone PySide6 + pyqtgraph + PyVista Desktop Workbench (`octsim-gui`)**:
+  - **Phantom / Simulation tabs** with smart config-fingerprinted caching (re-uses simulation results when settings are unchanged; highlights `↻ Re-run (settings changed)` on edits).
+  - Resizable **2×2 Quad-View** with collapsible parameter sidebar (`☰ Params`), **per-quadrant Maximize / Restore (`⛶` / `❐`, header double-click, or `Esc`)**, **Signal Type Sync**, coupled 2D/3D zoom with **`Fit View`**, and interactive **3D ROI bounds** (`Set ROI` / `Reset ROI`, dragging Z in A-Scan, X in B-Scan, Y in C-Scan to drive MIP/AIP slabs and PyVista 3D cropping):
+    - **A-Scan**: dual-axis depth A-line (left/bottom) and spectral interferogram `I(k)` (right/top) with independent `Signal` and `I(k)` toggles and synced horizontal value lines.
+    - **B-Scan (X–Z)**: cross-sectional view synced with A-Scan (`x`, `z`) and C-Scan (`y`).
+    - **C-Scan (X–Y)**: en-face view with `Depth Section (z)`, `MIP (ROI z)`, and `AIP (ROI z)` modes.
+    - **3D View (PyVista / VTK)**: pure volumetric rendering (`3D Composite`, `3D MIP`) with camera presets (`Iso`, `Top`, `Front`, `Side`, `Reset`), continuous `↻ Spin`, `Cube / Phys` aspect toggle, opacity slider, and A/B/C section guide lines.
+  - Simulation signal list: `Intensity (dB)`, `Intensity (linear)`, `Doppler` (server algorithm when connected, or pure-NumPy local Kasai PSM fallback when offline), and `Intensity / Doppler Overlay`.
+  - Phantom signal list: `Tissue Labels`, `Axial Velocity (vz)`, `Flow Speed (|v|)`, and `Heterogeneity`, with physical `(x, y, z)` crosshair sync between Phantom and Simulation tabs.
+- **Pluggable Flow Reconstruction Service Provider (`octsim.recon.provider`)**:
+  - `octsim` focuses on physics-based OCT/Doppler/OCTA simulation, basic FFT (`interferogram → complex OCT`), ground-truth extraction, and visualization.
+  - Flow reconstruction is delegated to registered `ReconstructionProvider` backends (`pimlab_grpc` for PIMLab-2.0's gRPC service, or `none` for pure simulation mode). The Engine tab dynamically populates available algorithms solely from the connected server.
+- **Self-Describing Standard Outputs**: Exports standard HDF5 (`.h5`) and `.npz` datasets with raw interferograms, reconstructed complex OCT, structure (dB), optional SS/MS components and flow volumes, pixel-aligned ground truth, motion trajectories, and full JSON config provenance.
 
-## Installation
+### Connecting to PIMLab-2.0 Reconstruction Service
 
-Requires Python 3.11 or 3.12 (recommended via [`uv`](https://docs.astral.sh/uv/)):
+Start PIMLab's gRPC server in another terminal:
 
 ```bash
-uv venv --python 3.12 .venv
-uv pip install --python .venv/bin/python -e ".[gui,dev]"
+cd /home/zyuan/Downloads/PIMLab-2.0
+uv run octlab serve --host 127.0.0.1 --port 50051
 ```
 
-Optional TIFF/NIfTI 3D volume import support:
+Then inspect available algorithms or run simulations directly from `octsim`:
 
 ```bash
-uv pip install --python .venv/bin/python -e ".[gui,io,dev]"
+uv run octsim recon-info --endpoint 127.0.0.1:50051
+uv run octsim run --preset doppler_tilted_vessels --provider pimlab_grpc --alg dls_pim -o doppler.h5
+```
+
+## Installation (`uv`)
+
+Requires Python 3.11 or 3.12 and [`uv`](https://docs.astral.sh/uv/):
+
+```bash
+# Core + GUI + dev tools (pytest, ruff, grpcio-tools)
+uv sync --extra gui
+
+# Include optional TIFF/NIfTI 3D volume import support
+uv sync --extra all
 ```
 
 ## Quick Start
@@ -46,33 +64,32 @@ uv pip install --python .venv/bin/python -e ".[gui,io,dev]"
 ### Launch the GUI Workbench
 
 ```bash
-.venv/bin/octsim-gui
+uv run octsim-gui
 # or:
-.venv/bin/octsim gui
+uv run octsim gui
 ```
 
 ### Run from CLI
 
 ```bash
 # List built-in presets
-.venv/bin/octsim presets
+uv run octsim presets
 
 # Run a preset and export self-describing HDF5
-.venv/bin/octsim run --preset doppler_tilted_vessels -o doppler.h5
+uv run octsim run --preset doppler_tilted_vessels -o doppler.h5
 
 # Run a custom YAML config
-.venv/bin/octsim run configs/vascular_tree_3d_cscan.yaml -o tree_3d.h5
+uv run octsim run configs/vascular_tree_3d_cscan.yaml -o tree_3d.h5
 ```
 
 ### Python API
 
 ```python
-from octsim.config import get_preset
-from octsim.io import run_simulation, save_dataset_h5
+import octsim
 
-cfg = get_preset("doppler_tilted_vessels")
-result, phantom = run_simulation(cfg)
-save_dataset_h5(result, "doppler_bscan.h5")
+cfg = octsim.get_preset("doppler_tilted_vessels")
+result, phantom = octsim.run_simulation(cfg)
+octsim.save_dataset_h5(result, "doppler_cscan.h5")
 ```
 
 ## HDF5 Dataset Schema (`octsim-v1`)
@@ -83,7 +100,7 @@ save_dataset_h5(result, "doppler_bscan.h5")
 | `complex_oct` | `(N_b, N_z, N_x)` | `complex64` | Reconstructed complex depth-resolved OCT field |
 | `structure_db` | `(N_b, N_z, N_x)` | `float32` | Log-magnitude OCT structure (99.8th pct = 0 dB) |
 | `ss_structure_db`, `ms_structure_db` | `(N_b, N_z, N_x)` | `float32` | Optional SS / MS decomposition (shared reference) |
-| `flow_preview` | `(N_b, N_z, N_x)` | `float32` | Default flow preview computed with `config.recon` |
+| `flow_preview` | `(N_b, N_z, N_x)` | `float32` | Optional flow preview computed via configured provider |
 | `axes/z_opl_um`, `x_um`, `y_um`, `k_rad_um`, `lambda_um`, `t_s` | 1D / 2D | `float64` | Physical coordinate axes and exact A-line timestamps |
 | `gt/tissue_labels` | `(N_b, N_z, N_x)` | `uint8` | OPL-aligned tissue labels (`0`=bg, `200`=wall, `201`=blood) |
 | `gt/vessel_mask` | `(N_b, N_z, N_x)` | `bool` | Blood lumen mask |
@@ -97,16 +114,17 @@ Full simulation parameters are stored in root attribute `config_json`.
 
 ## Built-in Presets (`configs/`)
 
-- `doppler_tilted_vessels` — oversampled Doppler B-scan with opposing tilted laminar vessels + transverse control vessel.
-- `stochastic_microvasculature` — `lambda_linear` SD-OCT dermis with random depth/size/orientation vessels (VMF + Murray-coupled velocities).
+- `doppler_tilted_vessels` — 3D Doppler C-scan (`Ny=16`) with opposing tilted laminar vessels + transverse control vessel.
+- `stochastic_microvasculature` — `lambda_linear` SD-OCT 3D C-scan (`Ny=16`) dermis with non-overlapping random vessels (VMF + Murray-coupled velocities).
 - `vascular_tree_3d_cscan` — 3D Murray's-law branching vascular tree with C-scan volume acquisition and microsaccade/cardiac/respiratory motion artifacts.
 - `bm_scan_octa` — repeated B-scan OCTA acquisition comparable to legacy `OCTA_MC`.
-- `retinal_840nm` — high-resolution 840 nm layered retinal phantom with dispersion mismatch.
+- `retinal_840nm` — high-resolution 840 nm layered retinal 3D C-scan (`Ny=16`) with dispersion mismatch.
 
-## Running Tests
+## Development (Tests & Lint)
 
 ```bash
-QT_QPA_PLATFORM=offscreen .venv/bin/pytest -v
+uv run ruff check src tests
+QT_QPA_PLATFORM=offscreen uv run pytest -v
 ```
 
 ## Citation
