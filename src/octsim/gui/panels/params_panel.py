@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from typing import Any
+
 from PySide6 import QtWidgets as W
 from PySide6.QtCore import Signal
 
@@ -16,18 +18,23 @@ from octsim.gui.widgets import (
     make_scrollable,
     make_section,
 )
+from octsim.recon.provider import AlgorithmDescriptor, ProviderStatus, list_providers
 
 
 class ParamsPanel(W.QWidget):
     """Grouped tabbed parameter dock with live derived optics readouts."""
 
     recon_changed = Signal()
-    phantom_dirty = Signal()
+    sim_params_changed = Signal()
+    provider_reconnect_requested = Signal()
 
     def __init__(self, config: SimulationConfig, parent: W.QWidget | None = None) -> None:
         super().__init__(parent)
         self._loading = False
         self._base_config = config.model_copy(deep=True)
+        self._alg_catalog: dict[str, AlgorithmDescriptor] = {}
+        self._dyn_widgets: dict[str, tuple[str, W.QWidget]] = {}
+        self._preferred_flow_method: str = ""
 
         root = W.QVBoxLayout(self)
         root.setContentsMargins(4, 4, 4, 4)
@@ -48,6 +55,7 @@ class ParamsPanel(W.QWidget):
         )
         root.addWidget(self.readout_label)
 
+        self._wire_sim_dirty_signals()
         self.load_config(config)
 
     # --- Tab 1: Source & Optics ---
@@ -88,7 +96,12 @@ class ParamsPanel(W.QWidget):
         self.n_repeats = make_int_spin(1, 1, 32, 1)
         self.inter_dt = make_double_spin(5.0, 0.2, 100.0, 0.5, 1, " ms")
         self.n_y = make_int_spin(1, 1, 512, 4)
-        self.fov_y = make_double_spin(500.0, 20.0, 5000.0, 20.0, 0, " µm")
+        self.n_y.setToolTip(
+            "Number of slow-axis Y B-scan frames: Ny=1 is a single 2D B-scan at y=0; "
+            "Ny>1 simulates a full 3D C-scan spanning the full phantom Y size."
+        )
+        self.scan_mode.currentTextChanged.connect(self._on_scan_mode_changed)
+        self.n_y.valueChanged.connect(self._on_ny_changed)
         o_form.addRow("Beam waist w₀:", self.waist)
         o_form.addRow("Focal depth:", self.z_focus)
         o_form.addRow("Scan rate fA:", self.scan_rate)
@@ -99,7 +112,6 @@ class ParamsPanel(W.QWidget):
         o_form.addRow("B-scan repeats:", self.n_repeats)
         o_form.addRow("Inter-B-scan ΔT:", self.inter_dt)
         o_form.addRow("C-scan frames Ny:", self.n_y)
-        o_form.addRow("FOV y:", self.fov_y)
         lay.addWidget(o_box)
         lay.addStretch(1)
 
@@ -120,6 +132,12 @@ class ParamsPanel(W.QWidget):
         self.dz = make_double_spin(5.0, 1.0, 50.0, 0.5, 1, " µm")
         self.dy = make_double_spin(10.0, 1.0, 50.0, 0.5, 1, " µm")
         self.dx = make_double_spin(5.0, 1.0, 50.0, 0.5, 1, " µm")
+        grid_tip = (
+            "3D phantom tissue voxel grid (Nz, Ny, Nx) × (dz, dy, dx) in µm — "
+            "defines the physical tissue volume & geometry resolution (independent of OCT A-line/B-scan count)."
+        )
+        for sp in (self.nz, self.ny, self.nx, self.dz, self.dy, self.dx):
+            sp.setToolTip(grid_tip)
         t_form.addRow("Grid Nz:", self.nz)
         t_form.addRow("Grid Ny:", self.ny)
         t_form.addRow("Grid Nx:", self.nx)
@@ -278,30 +296,222 @@ class ParamsPanel(W.QWidget):
         e_form.addRow("Random seed:", self.seed)
         lay.addWidget(e_box)
 
-        r_box, r_form = make_section("Flow Preview (Live — No Re-Sim)")
-        self.flow_method = make_combo(["pim", "dls_pim", "psm", "octa"])
-        self.motion_corr = make_combo(["off", "common", "guard"])
-        self.pim_alpha = make_double_spin(1.0, 0.1, 4.0, 0.1, 2)
-        self.pim_sz = make_double_spin(2.0, 0.0, 16.0, 0.5, 1)
-        self.pim_sx = make_double_spin(8.0, 0.0, 64.0, 1.0, 1)
-        self.pim_lag = make_int_spin(1, 1, 8, 1)
-        self.octa_kernel = make_int_spin(5, 3, 15, 2)
-        r_form.addRow("Estimator:", self.flow_method)
-        r_form.addRow("Motion corr:", self.motion_corr)
-        r_form.addRow("PIM α:", self.pim_alpha)
-        r_form.addRow("Smooth σz:", self.pim_sz)
-        r_form.addRow("Smooth σx:", self.pim_sx)
-        r_form.addRow("Lag L:", self.pim_lag)
-        r_form.addRow("OCTA kernel:", self.octa_kernel)
+        r_box, r_form = make_section("Reconstruction Service Provider")
+        self.provider_combo = make_combo(list_providers())
+        self.provider_endpoint = W.QLineEdit("127.0.0.1:50051")
+        self.provider_endpoint.setPlaceholderText("host:port, grpc://..., or unix:///...")
+        self.provider_endpoint.returnPressed.connect(self.provider_reconnect_requested.emit)
+        self.connect_btn = W.QPushButton("Connect / Refresh")
+        self.connect_btn.clicked.connect(self.provider_reconnect_requested.emit)
+        self.provider_status_label = W.QLabel("Not checked")
+        self.provider_status_label.setWordWrap(True)
+        self.provider_status_label.setStyleSheet("color:#9ab0c8;")
+
+        self.flow_method = W.QComboBox()
+        self.flow_method.setEditable(False)
+        self.flow_method.addItem("Local PSM (server offline)", userData="")
+        self.flow_method.setEnabled(False)
+        self.flow_method.setToolTip("Algorithms are populated dynamically from the connected reconstruction server")
+
+        self.dynamic_params_container = W.QWidget()
+        self.dynamic_params_layout = W.QFormLayout(self.dynamic_params_container)
+        self.dynamic_params_layout.setContentsMargins(0, 4, 0, 0)
+
+        r_form.addRow("Provider:", self.provider_combo)
+        r_form.addRow("Endpoint:", self.provider_endpoint)
+        r_form.addRow(self.connect_btn)
+        r_form.addRow("Status:", self.provider_status_label)
+        r_form.addRow("Algorithm:", self.flow_method)
+        r_form.addRow(self.dynamic_params_container)
         lay.addWidget(r_box)
         lay.addStretch(1)
 
-        for sig_src in (self.flow_method, self.motion_corr):
-            sig_src.currentIndexChanged.connect(self._emit_recon_changed)
-        for sp in (self.pim_alpha, self.pim_sz, self.pim_sx, self.pim_lag, self.octa_kernel):
-            sp.valueChanged.connect(self._emit_recon_changed)
+        self.provider_combo.currentTextChanged.connect(self._on_provider_combo_changed)
+        self.flow_method.currentTextChanged.connect(self._on_alg_selection_changed)
 
         self.tabs.addTab(make_scrollable(w), "Engine")
+
+    def _on_provider_combo_changed(self, _text: str) -> None:
+        if not self._loading:
+            self.provider_reconnect_requested.emit()
+
+    def _on_alg_selection_changed(self) -> None:
+        if self._loading or not self.flow_method.isEnabled():
+            return
+        alg_id = str(self.flow_method.currentData() or "").strip()
+        if not alg_id:
+            return
+        self._preferred_flow_method = alg_id
+        self._rebuild_dynamic_params(alg_id, {})
+        self._emit_recon_changed()
+
+    def set_provider_catalog(self, status: ProviderStatus, algorithms: list[AlgorithmDescriptor]) -> None:
+        """Update provider status indicator, server-provided algorithm dropdown, and dynamic parameter form."""
+        if status.connected:
+            color = "#56d9c3" if status.provider_id != "none" else "#b6c6d9"
+            ver = f" v{status.version}" if status.version else ""
+            cnt = f" · {len(algorithms)} algs" if status.provider_id != "none" else ""
+            self.provider_status_label.setText(f"Connected{ver}{cnt}\n{status.detail}")
+            self.provider_status_label.setStyleSheet(f"color:{color};")
+        else:
+            self.provider_status_label.setText(f"Offline ({status.endpoint}): {status.detail}")
+            self.provider_status_label.setStyleSheet("color:#ff8585;")
+
+        filtered = [a for a in algorithms if a.id != "struct"]
+        self._alg_catalog = {a.id: a for a in filtered}
+        self._loading = True
+        try:
+            self.flow_method.clear()
+            if status.connected and status.provider_id != "none" and filtered:
+                for a in filtered:
+                    self.flow_method.addItem(a.id, userData=a.id)
+                    idx = self.flow_method.count() - 1
+                    bm_note = " [BM-scan OCTA: requires repeated B-scans]" if a.multi_bscan else ""
+                    self.flow_method.setItemData(idx, f"{a.label} — {a.description}{bm_note}", role=3)  # ToolTipRole
+                self.flow_method.setEnabled(True)
+                target = self._preferred_flow_method if self._preferred_flow_method in self._alg_catalog else filtered[0].id
+                match_idx = self.flow_method.findData(target)
+                if match_idx >= 0:
+                    self.flow_method.setCurrentIndex(match_idx)
+                    self._preferred_flow_method = target
+            else:
+                placeholder = "Local PSM (provider='none')" if status.provider_id == "none" else "Local PSM (server offline)"
+                self.flow_method.addItem(placeholder, userData="")
+                self.flow_method.setEnabled(False)
+        finally:
+            self._loading = False
+
+        if self.flow_method.isEnabled():
+            alg_id = str(self.flow_method.currentData() or "").strip()
+            self._rebuild_dynamic_params(alg_id, self._collect_dynamic_params())
+        else:
+            while self.dynamic_params_layout.rowCount():
+                self.dynamic_params_layout.removeRow(0)
+            self._dyn_widgets.clear()
+
+    def _collect_dynamic_params(self) -> dict[str, Any]:
+        out: dict[str, Any] = {}
+        for key, (kind, widget) in self._dyn_widgets.items():
+            if kind == "choice":
+                cb = widget  # type: ignore[assignment]
+                data = cb.currentData()
+                out[key] = data if data is not None else cb.currentText()
+            elif kind == "bool":
+                out[key] = widget.isChecked()  # type: ignore[attr-defined]
+            elif kind == "int":
+                out[key] = int(widget.value())  # type: ignore[attr-defined]
+            elif kind == "float":
+                out[key] = float(widget.value())  # type: ignore[attr-defined]
+        return out
+
+    def _rebuild_dynamic_params(self, alg_id: str, values: dict[str, Any]) -> None:
+        while self.dynamic_params_layout.rowCount():
+            self.dynamic_params_layout.removeRow(0)
+        self._dyn_widgets.clear()
+        desc = self._alg_catalog.get(alg_id)
+        if desc is None:
+            return
+        for p in desc.parameters:
+            if p.key == "bank":
+                continue
+            cur = values.get(p.key, p.default)
+            widget: W.QWidget
+            if p.kind == "choice" and p.choices:
+                cb = W.QComboBox()
+                for ck, clabel in p.choices.items():
+                    cb.addItem(f"{clabel} ({ck})", userData=ck)
+                match_idx = cb.findData(str(cur))
+                if match_idx >= 0:
+                    cb.setCurrentIndex(match_idx)
+                cb.currentIndexChanged.connect(self._emit_recon_changed)
+                widget = cb
+            elif p.kind == "bool":
+                chk = W.QCheckBox()
+                chk.setChecked(bool(cur))
+                chk.toggled.connect(self._emit_recon_changed)
+                widget = chk
+            elif p.kind == "int":
+                lo = int(p.min_val) if p.min_val is not None else -10000
+                hi = int(p.max_val) if p.max_val is not None else 10000
+                st = int(p.step_val) if p.step_val is not None else 1
+                sp = make_int_spin(int(cur) if cur is not None else 0, lo, hi, max(1, st))
+                sp.valueChanged.connect(self._emit_recon_changed)
+                widget = sp
+            elif p.kind == "float":
+                lo = float(p.min_val) if p.min_val is not None else -1e6
+                hi = float(p.max_val) if p.max_val is not None else 1e6
+                st = float(p.step_val) if p.step_val is not None else 0.1
+                sp = make_double_spin(float(cur) if cur is not None else 0.0, lo, hi, st, 2)
+                sp.valueChanged.connect(self._emit_recon_changed)
+                widget = sp
+            else:
+                continue
+            if p.tip:
+                widget.setToolTip(p.tip)
+            self._dyn_widgets[p.key] = (p.kind, widget)
+            self.dynamic_params_layout.addRow(f"{p.label}:", widget)
+
+    def _on_scan_mode_changed(self, mode: str) -> None:
+        if self._loading:
+            return
+        if mode == "cscan_3d" and self.n_y.value() <= 1:
+            self.n_y.blockSignals(True)
+            self.n_y.setValue(16)
+            self.n_y.blockSignals(False)
+            self._emit_sim_params_changed()
+        elif mode == "bscan_doppler" and self.n_y.value() > 1:
+            self.n_y.blockSignals(True)
+            self.n_y.setValue(1)
+            self.n_y.blockSignals(False)
+            self._emit_sim_params_changed()
+
+    def _on_ny_changed(self, val: int) -> None:
+        if self._loading:
+            return
+        if val > 1 and self.scan_mode.currentText() == "bscan_doppler":
+            self.scan_mode.blockSignals(True)
+            self.scan_mode.setCurrentText("cscan_3d")
+            self.scan_mode.blockSignals(False)
+
+    def _emit_sim_params_changed(self, *_args) -> None:
+        if not self._loading:
+            self.sim_params_changed.emit()
+
+    def _wire_sim_dirty_signals(self) -> None:
+        spin_widgets = (
+            self.lam0, self.bw, self.n_k, self.rolloff, self.beta2, self.snr_db,
+            self.waist, self.z_focus, self.scan_rate, self.oversampling, self.fov_x,
+            self.n_alines, self.n_repeats, self.inter_dt, self.n_y,
+            self.nz, self.ny, self.nx, self.dz, self.dy, self.dx,
+            self.het_level, self.het_corr, self.surf_rough, self.ri_std,
+            self.blood_mus, self.blood_mua, self.blood_diff, self.blood_rho,
+            self.stoch_n, self.stoch_rmean, self.stoch_doppler, self.stoch_kappa, self.stoch_vmean,
+            self.tree_r, self.tree_v, self.tree_depth, self.tree_ang, self.tree_tort,
+            self.mot_resp_amp, self.mot_resp_hz, self.mot_card_amp, self.mot_card_hz,
+            self.mot_z_drift, self.mot_vib, self.mot_sacc_rate, self.mot_sacc_amp, self.mot_jitter,
+            self.n_photons, self.max_order, self.n_anchors, self.seed,
+        )
+        for sp in spin_widgets:
+            sp.valueChanged.connect(self._emit_sim_params_changed)
+
+        combo_widgets = (
+            self.spec_shape, self.domain, self.scan_mode,
+            self.stoch_loc, self.stoch_rdist, self.stoch_odist, self.stoch_vdist,
+            self.ext_kind,
+        )
+        for cb in combo_widgets:
+            cb.currentIndexChanged.connect(self._emit_sim_params_changed)
+
+        check_widgets = (
+            self.balanced, self.stoch_en, self.tree_en, self.ext_en,
+            self.mot_en, self.fresnel, self.sep_ss_ms,
+        )
+        for chk in check_widgets:
+            chk.toggled.connect(self._emit_sim_params_changed)
+
+        self.ext_path.textChanged.connect(self._emit_sim_params_changed)
+        self.ext_vel_path.textChanged.connect(self._emit_sim_params_changed)
+        self.vessel_table.itemChanged.connect(self._emit_sim_params_changed)
 
     def _emit_recon_changed(self) -> None:
         if not self._loading:
@@ -330,11 +540,13 @@ class ParamsPanel(W.QWidget):
         self.vessel_table.insertRow(r)
         for c, val in enumerate(["0", "300", "35", "75", "8"]):
             self.vessel_table.setItem(r, c, W.QTableWidgetItem(val))
+        self._emit_sim_params_changed()
 
     def _del_vessel_row(self) -> None:
         r = self.vessel_table.currentRow()
         if r >= 0:
             self.vessel_table.removeRow(r)
+            self._emit_sim_params_changed()
 
     def load_config(self, cfg: SimulationConfig) -> None:
         self._loading = True
@@ -360,7 +572,6 @@ class ParamsPanel(W.QWidget):
             self.n_repeats.setValue(cfg.optics.n_bscan_repeats)
             self.inter_dt.setValue(cfg.optics.inter_bscan_dt_s * 1e3)
             self.n_y.setValue(cfg.optics.n_y)
-            self.fov_y.setValue(cfg.optics.fov_y_um)
 
             self.nz.setValue(cfg.tissue.grid_shape[0])
             self.ny.setValue(cfg.tissue.grid_shape[1])
@@ -373,7 +584,9 @@ class ParamsPanel(W.QWidget):
             self.surf_rough.setValue(cfg.tissue.surface_roughness_um)
             self.ri_std.setValue(cfg.tissue.ri_fluctuation_std)
 
-            self.blood_mus.setValue(cfg.flow.blood_mu_s_override_mm_inv or 6.0)
+            self.blood_mus.setValue(
+                6.0 if cfg.flow.blood_mu_s_override_mm_inv is None else cfg.flow.blood_mu_s_override_mm_inv
+            )
             self.blood_mua.setValue(cfg.flow.blood_mu_a_mm_inv)
             self.blood_diff.setValue(cfg.flow.diffusion_um2_s)
             self.blood_rho.setValue(cfg.flow.blood_density_um3)
@@ -430,13 +643,22 @@ class ParamsPanel(W.QWidget):
             self.seed.setValue(e.seed)
 
             rc = cfg.recon
-            self.flow_method.setCurrentText(rc.flow_method)
-            self.motion_corr.setCurrentText(rc.motion_corr)
-            self.pim_alpha.setValue(rc.pim_alpha)
-            self.pim_sz.setValue(rc.pim_sigma_z)
-            self.pim_sx.setValue(rc.pim_sigma_x)
-            self.pim_lag.setValue(rc.pim_lag)
-            self.octa_kernel.setValue(rc.octa_kernel)
+            if self.provider_combo.findText(rc.provider) < 0:
+                self.provider_combo.addItem(rc.provider)
+            self.provider_combo.setCurrentText(rc.provider)
+            self.provider_endpoint.setText(rc.provider_endpoint)
+            self._preferred_flow_method = rc.flow_method
+            if self.flow_method.isEnabled() and rc.flow_method in self._alg_catalog:
+                match_idx = self.flow_method.findData(rc.flow_method)
+                if match_idx >= 0:
+                    self.flow_method.setCurrentIndex(match_idx)
+                dyn_vals = dict(rc.algorithm_params)
+                dyn_vals.setdefault("motion", "raw" if rc.motion_corr == "off" else rc.motion_corr)
+                self._rebuild_dynamic_params(rc.flow_method, dyn_vals)
+            elif not self.flow_method.isEnabled():
+                while self.dynamic_params_layout.rowCount():
+                    self.dynamic_params_layout.removeRow(0)
+                self._dyn_widgets.clear()
         finally:
             self._loading = False
         self._update_readouts()
@@ -463,7 +685,6 @@ class ParamsPanel(W.QWidget):
         cfg.optics.n_bscan_repeats = self.n_repeats.value()
         cfg.optics.inter_bscan_dt_s = self.inter_dt.value() * 1e-3
         cfg.optics.n_y = self.n_y.value()
-        cfg.optics.fov_y_um = self.fov_y.value()
 
         cfg.tissue.grid_shape = (self.nz.value(), self.ny.value(), self.nx.value())
         cfg.tissue.voxel_size_um = (self.dz.value(), self.dy.value(), self.dx.value())
@@ -500,6 +721,36 @@ class ParamsPanel(W.QWidget):
         cfg.flow.external.path = self.ext_path.text().strip()
         cfg.flow.external.velocity_path = self.ext_vel_path.text().strip()
 
+        cfg.flow.explicit_vessels = self._parse_explicit_vessels()
+
+        cfg.motion.enabled = self.mot_en.isChecked()
+        cfg.motion.axial_resp_amp_um = self.mot_resp_amp.value()
+        cfg.motion.axial_resp_hz = self.mot_resp_hz.value()
+        cfg.motion.axial_cardiac_amp_um = self.mot_card_amp.value()
+        cfg.motion.axial_cardiac_hz = self.mot_card_hz.value()
+        cfg.motion.axial_drift_um_s = self.mot_z_drift.value()
+        cfg.motion.axial_vib_std_um = self.mot_vib.value()
+        cfg.motion.microsaccade_rate_hz = self.mot_sacc_rate.value()
+        cfg.motion.microsaccade_amp_um = self.mot_sacc_amp.value()
+        cfg.motion.phase_jitter_std_rad = self.mot_jitter.value()
+
+        cfg.engine.n_photons_per_aline = self.n_photons.value()
+        cfg.engine.max_scattering_order = self.max_order.value()
+        cfg.engine.n_anchor_wavelengths = self.n_anchors.value()
+        cfg.engine.include_fresnel_interfaces = self.fresnel.isChecked()
+        cfg.engine.separate_ss_ms = self.sep_ss_ms.isChecked()
+        cfg.engine.seed = self.seed.value()
+
+        cfg.recon.provider = self.provider_combo.currentText().strip() or "pimlab_grpc"
+        cfg.recon.provider_endpoint = self.provider_endpoint.text().strip() or "127.0.0.1:50051"
+        alg = str(self.flow_method.currentData() or "").strip() if self.flow_method.isEnabled() else ""
+        cfg.recon.flow_method = alg or self._preferred_flow_method or "psm"
+        cfg.recon.algorithm_params = self._collect_dynamic_params()
+        if "motion" in cfg.recon.algorithm_params:
+            cfg.recon.motion_corr = str(cfg.recon.algorithm_params["motion"])  # type: ignore[assignment]
+        return cfg
+
+    def _parse_explicit_vessels(self) -> list[ExplicitVesselConfig]:
         vessels: list[ExplicitVesselConfig] = []
         for r in range(self.vessel_table.rowCount()):
             try:
@@ -521,34 +772,7 @@ class ParamsPanel(W.QWidget):
                 )
             except (AttributeError, ValueError):
                 continue
-        cfg.flow.explicit_vessels = vessels
-
-        cfg.motion.enabled = self.mot_en.isChecked()
-        cfg.motion.axial_resp_amp_um = self.mot_resp_amp.value()
-        cfg.motion.axial_resp_hz = self.mot_resp_hz.value()
-        cfg.motion.axial_cardiac_amp_um = self.mot_card_amp.value()
-        cfg.motion.axial_cardiac_hz = self.mot_card_hz.value()
-        cfg.motion.axial_drift_um_s = self.mot_z_drift.value()
-        cfg.motion.axial_vib_std_um = self.mot_vib.value()
-        cfg.motion.microsaccade_rate_hz = self.mot_sacc_rate.value()
-        cfg.motion.microsaccade_amp_um = self.mot_sacc_amp.value()
-        cfg.motion.phase_jitter_std_rad = self.mot_jitter.value()
-
-        cfg.engine.n_photons_per_aline = self.n_photons.value()
-        cfg.engine.max_scattering_order = self.max_order.value()
-        cfg.engine.n_anchor_wavelengths = self.n_anchors.value()
-        cfg.engine.include_fresnel_interfaces = self.fresnel.isChecked()
-        cfg.engine.separate_ss_ms = self.sep_ss_ms.isChecked()
-        cfg.engine.seed = self.seed.value()
-
-        cfg.recon.flow_method = self.flow_method.currentText()  # type: ignore[assignment]
-        cfg.recon.motion_corr = self.motion_corr.currentText()  # type: ignore[assignment]
-        cfg.recon.pim_alpha = self.pim_alpha.value()
-        cfg.recon.pim_sigma_z = self.pim_sz.value()
-        cfg.recon.pim_sigma_x = self.pim_sx.value()
-        cfg.recon.pim_lag = self.pim_lag.value()
-        cfg.recon.octa_kernel = self.octa_kernel.value()
-        return cfg
+        return vessels
 
     def _update_readouts(self) -> None:
         if self._loading:

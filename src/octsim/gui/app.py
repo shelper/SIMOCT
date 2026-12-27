@@ -1,4 +1,4 @@
-"""Application setup and launcher for the SIMOCT PySide6 + pyqtgraph + PyVista GUI."""
+"""Application setup and launcher for the octsim PySide6 + pyqtgraph + PyVista GUI."""
 
 from __future__ import annotations
 
@@ -8,24 +8,15 @@ import sys
 # Ensure qtpy/pyvistaqt bind to PySide6 before any Qt or VTK imports
 os.environ.setdefault("QT_API", "pyside6")
 
-# On Linux Wayland sessions, run Qt via XWayland so VTK's QVTKRenderWindowInteractor renders reliably
-if (
-    sys.platform == "linux"
-    and os.environ.get("WAYLAND_DISPLAY")
-    and os.environ.get("DISPLAY")
-    and "QT_QPA_PLATFORM" not in os.environ
-):
-    os.environ["QT_QPA_PLATFORM"] = "xcb"
-
 import pyqtgraph as pg
 from PySide6 import QtWidgets as W
-from PySide6.QtGui import QColor, QPalette
+from PySide6.QtGui import QColor, QPalette, QSurfaceFormat
 
 from octsim.gui.main_window import MainWindow
 
 
 def configure_app(app: W.QApplication) -> None:
-    app.setApplicationName("SIMOCT")
+    app.setApplicationName("octsim")
     app.setStyle("Fusion")
     palette = QPalette()
     colors = {
@@ -59,6 +50,14 @@ def configure_app(app: W.QApplication) -> None:
 def main() -> int:
     app = W.QApplication.instance()
     owns_app = app is None
+    if owns_app and os.environ.get("QT_QPA_PLATFORM") != "offscreen":
+        fmt = QSurfaceFormat()
+        fmt.setRenderableType(QSurfaceFormat.RenderableType.OpenGL)
+        fmt.setVersion(3, 2)
+        fmt.setProfile(QSurfaceFormat.OpenGLContextProfile.CoreProfile)
+        fmt.setDepthBufferSize(24)
+        fmt.setSwapBehavior(QSurfaceFormat.SwapBehavior.DoubleBuffer)
+        QSurfaceFormat.setDefaultFormat(fmt)
     if app is None:
         app = W.QApplication(sys.argv)
     configure_app(app)

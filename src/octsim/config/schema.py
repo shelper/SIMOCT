@@ -126,7 +126,6 @@ class OpticsScanConfig(BaseModel):
     n_bscan_repeats: int = Field(1, ge=1, le=64)
     inter_bscan_dt_s: float = Field(0.005, gt=0.0)
     n_y: int = Field(1, ge=1, le=2048)
-    fov_y_um: float = Field(500.0, gt=0.0)
     flyback_duty_cycle: float = Field(0.8, gt=0.05, le=1.0)
 
     def effective_beam_waist_um(self, lambda0_um: float, n_medium: float = 1.38) -> float:
@@ -164,12 +163,6 @@ class OpticsScanConfig(BaseModel):
     @property
     def dt_aline_s(self) -> float:
         return 1.0 / self.scan_rate_hz
-
-    @property
-    def dy_scan_um(self) -> float:
-        if self.n_y <= 1:
-            return 0.0
-        return self.fov_y_um / (self.n_y - 1)
 
     def max_unambiguous_vz_mm_s(self, lambda0_nm: float, n_medium: float = 1.38) -> float:
         """Maximum axial velocity before |phase shift| = pi between adjacent A-lines."""
@@ -376,11 +369,6 @@ class ReconConfig(BaseModel):
     flow_method: str = "dls_pim"
     motion_corr: MotionCorrMode = "common"
     algorithm_params: dict[str, Any] = Field(default_factory=dict)
-    pim_alpha: float = Field(1.0, gt=0.0, le=4.0)
-    pim_sigma_z: float = Field(2.0, ge=0.0, le=32.0)
-    pim_sigma_x: float = Field(8.0, ge=0.0, le=128.0)
-    pim_lag: int = Field(1, ge=1, le=16)
-    octa_kernel: int = Field(5, ge=3, le=15)
 
 
 class SimulationConfig(BaseModel):
