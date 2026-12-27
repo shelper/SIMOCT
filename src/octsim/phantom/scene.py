@@ -223,16 +223,31 @@ def _sample_static_scatterers(
             continue
         h_vals = heterogeneity[iz, iy, ix].astype(np.float64)
         mod = np.clip(1.0 + eta * h_vals, 0.10, 3.0)
-        weights = mod / np.sum(mod)
-        n_part = int(round(len(iz) * vox_vol * rho * density_scale))
-        n_part = max(1, n_part)
-        chosen = rng.choice(len(iz), size=n_part, replace=True, p=weights)
-        px = x_min_um + (ix[chosen] + rng.random(n_part)) * dx
-        py = y_min_um + (iy[chosen] + rng.random(n_part)) * dy
-        pz = (iz[chosen] + rng.random(n_part)) * dz
+        mean_mod = float(np.mean(mod))
+        if mean_mod > 1e-12:
+            mod /= mean_mod
+        lam = vox_vol * rho * density_scale * mod
+        counts = rng.poisson(lam)
+        n_part = int(np.sum(counts))
+        if n_part <= 0:
+            # Guarantee at least 1 scatterer if density > 0
+            idx_one = int(rng.integers(0, len(iz)))
+            px = x_min_um + (ix[idx_one : idx_one + 1] + rng.random(1)) * dx
+            py = y_min_um + (iy[idx_one : idx_one + 1] + rng.random(1)) * dy
+            pz = (iz[idx_one : idx_one + 1] + rng.random(1)) * dz
+            pos_chunks.append(np.column_stack([px, py, pz]))
+            amp_chunks.append(np.ones(1, dtype=np.float64))
+            continue
+        rep_ix = np.repeat(ix, counts)
+        rep_iy = np.repeat(iy, counts)
+        rep_iz = np.repeat(iz, counts)
+        rep_h = np.repeat(h_vals, counts)
+        px = x_min_um + (rep_ix + rng.random(n_part)) * dx
+        py = y_min_um + (rep_iy + rng.random(n_part)) * dy
+        pz = (rep_iz + rng.random(n_part)) * dz
         pos_chunks.append(np.column_stack([px, py, pz]))
         # Subtle log-normal scatterer size/reflectivity variance + heterogeneity modulation
-        amp = np.clip(1.0 + 0.5 * eta * h_vals[chosen], 0.2, 2.5) * rng.lognormal(0.0, 0.25, size=n_part)
+        amp = np.clip(1.0 + 0.5 * eta * rep_h, 0.2, 2.5) * rng.lognormal(0.0, 0.25, size=n_part)
         amp_chunks.append(amp)
 
     if not pos_chunks:

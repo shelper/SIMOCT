@@ -29,6 +29,7 @@ def generate_motion_trajectory(
     optics: OpticsScanConfig,
     motion: MotionArtifactConfig,
     seed: int = 0,
+    fov_y_um: float | None = None,
 ) -> MotionTrajectory:
     """Build exact scan timeline and synthesize bulk motion + microsaccades + jitter."""
     nx = optics.effective_n_alines
@@ -45,24 +46,34 @@ def generate_motion_trajectory(
     frame_period = max(bscan_dur / max(optics.flyback_duty_cycle, 0.05), bscan_dur)
     a_offsets = np.arange(nx, dtype=np.float64) * dt_a
 
+    y_span = float(fov_y_um) if fov_y_um is not None else 0.0
+    y_grid = (
+        np.linspace(-0.5 * y_span, 0.5 * y_span, optics.n_y, dtype=np.float64)
+        if optics.n_y > 1 and y_span > 0.0
+        else np.zeros(optics.n_y, dtype=np.float64)
+    )
     if optics.scan_mode == "bscan_doppler":
-        t_s[0] = a_offsets
+        n_rep = 1
     elif optics.scan_mode == "bm_scan_octa":
-        for b in range(n_bscan):
-            t_s[b] = b * optics.inter_bscan_dt_s + a_offsets
-            rep_idx_arr[b] = b
-    else:  # cscan_3d
-        y_grid = np.linspace(-0.5 * optics.fov_y_um, 0.5 * optics.fov_y_um, optics.n_y, dtype=np.float64) if optics.n_y > 1 else np.zeros(1)
-        b = 0
-        t_cursor = 0.0
-        for iy in range(optics.n_y):
-            for r in range(optics.n_bscan_repeats):
-                t_s[b] = t_cursor + a_offsets
-                y_coords[b] = y_grid[iy]
-                y_idx_arr[b] = iy
-                rep_idx_arr[b] = r
-                b += 1
-                t_cursor += max(optics.inter_bscan_dt_s, frame_period) if optics.n_bscan_repeats > 1 else frame_period
+        n_rep = max(2, optics.n_bscan_repeats)
+    else:
+        n_rep = optics.n_bscan_repeats
+
+    b = 0
+    t_cursor = 0.0
+    for iy in range(optics.n_y):
+        for r in range(n_rep):
+            t_s[b] = t_cursor + a_offsets
+            y_coords[b] = y_grid[iy]
+            y_idx_arr[b] = iy
+            rep_idx_arr[b] = r
+            b += 1
+            if optics.scan_mode == "bm_scan_octa":
+                t_cursor += optics.inter_bscan_dt_s
+            elif n_rep > 1:
+                t_cursor += max(optics.inter_bscan_dt_s, frame_period)
+            else:
+                t_cursor += frame_period
 
     if not motion.enabled:
         zeros = np.zeros_like(t_s)

@@ -32,6 +32,8 @@ def test_gui_pyvista_quad_view_maximize_and_sync(tmp_path):
 
     # Test single B-scan (N_y = 1): C-scan & 3D stay on 3D phantom with embedded simulated B-scan
     cfg = get_preset("doppler_tilted_vessels")
+    cfg.optics.scan_mode = "bscan_doppler"
+    cfg.optics.n_y = 1
     cfg.source.n_k = 128
     cfg.optics.n_alines = 48
     cfg.engine.n_photons_per_aline = 48

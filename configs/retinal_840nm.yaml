@@ -23,12 +23,11 @@ optics:
   scan_rate_hz: 70000.0
   oversampling_ratio: 4.0
   fov_x_um: 800.0
-  n_alines: 256
-  scan_mode: bscan_doppler
+  n_alines: 160
+  scan_mode: cscan_3d
   n_bscan_repeats: 1
   inter_bscan_dt_s: 0.005
-  n_y: 1
-  fov_y_um: 500.0
+  n_y: 16
   flyback_duty_cycle: 0.8
 tissue:
   grid_shape:
@@ -45,37 +44,37 @@ tissue:
     thickness_um: 60.0
     n_medium: 1.38
     mu_a_mm_inv: 0.05
-    particle_diameter_um: 1.2
+    particle_diameter_um: 0.7
     particle_n: 1.46
-    number_density_um3: 0.0004
-    mu_s_override_mm_inv: null
+    number_density_um3: 0.006
+    mu_s_override_mm_inv: 4.0
     g_override: null
   - name: IPL/INL
     thickness_um: 160.0
     n_medium: 1.36
     mu_a_mm_inv: 0.04
-    particle_diameter_um: 1.6
+    particle_diameter_um: 0.9
     particle_n: 1.45
-    number_density_um3: 0.00022
-    mu_s_override_mm_inv: null
+    number_density_um3: 0.0035
+    mu_s_override_mm_inv: 2.5
     g_override: null
   - name: RPE
     thickness_um: 35.0
     n_medium: 1.44
     mu_a_mm_inv: 1.2
-    particle_diameter_um: 1.0
+    particle_diameter_um: 0.6
     particle_n: 1.6
-    number_density_um3: 0.0006
-    mu_s_override_mm_inv: null
+    number_density_um3: 0.008
+    mu_s_override_mm_inv: 10.0
     g_override: null
   - name: Choroid
     thickness_um: 260.0
     n_medium: 1.39
     mu_a_mm_inv: 0.25
-    particle_diameter_um: 2.0
+    particle_diameter_um: 1.0
     particle_n: 1.5
-    number_density_um3: 0.00025
-    mu_s_override_mm_inv: null
+    number_density_um3: 0.004
+    mu_s_override_mm_inv: 3.5
     g_override: null
   heterogeneity_level: 0.28
   heterogeneity_corr_um: 18.0
@@ -85,7 +84,7 @@ flow:
   blood_particle_diameter_um: 6.0
   blood_particle_n: 1.41
   blood_n_medium: 1.35
-  blood_density_um3: 0.001
+  blood_density_um3: 0.004
   blood_mu_a_mm_inv: 0.6
   blood_mu_s_override_mm_inv: 6.5
   blood_g_override: 0.92
@@ -188,15 +187,15 @@ motion:
   microsaccade_amp_um: 15.0
   phase_jitter_std_rad: 0.0
 engine:
-  n_photons_per_aline: 350
-  max_scattering_order: 6
+  n_photons_per_aline: 128
+  max_scattering_order: 4
   n_anchor_wavelengths: 1
   include_fresnel_interfaces: true
   separate_ss_ms: false
   seed: 840
   n_threads: 0
-  max_static_particles: 120000
-  max_dynamic_particles: 60000
+  max_static_particles: 1500000
+  max_dynamic_particles: 300000
 recon:
   window: hann
   zero_pad_factor: 2

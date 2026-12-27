@@ -21,7 +21,7 @@ from pathlib import Path
 from typing import Literal
 
 import yaml
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 SpectralShape = Literal["gaussian", "super_gaussian", "lorentzian"]
 SamplingDomain = Literal["k_linear", "lambda_linear"]
@@ -56,7 +56,7 @@ class SourceConfig(BaseModel):
     bandwidth_span_factor: float = Field(3.0, ge=1.5, le=6.0)
 
     @model_validator(mode="after")
-    def _check_bandwidth(self) -> "SourceConfig":
+    def _check_bandwidth(self) -> SourceConfig:
         if self.bandwidth_fwhm_nm * self.bandwidth_span_factor * 0.5 >= self.center_wavelength_nm:
             raise ValueError("Spectral span exceeds center wavelength (negative wavelength).")
         return self
@@ -110,6 +110,8 @@ class SourceConfig(BaseModel):
 
 class OpticsScanConfig(BaseModel):
     """Focused Gaussian beam optics and scanning protocol."""
+
+    model_config = ConfigDict(extra="ignore")
 
     beam_waist_um: float = Field(10.0, gt=0.5, le=200.0)
     focal_length_mm: float | None = Field(None, gt=0.5)
@@ -178,9 +180,9 @@ class OpticsScanConfig(BaseModel):
     @property
     def total_bscans(self) -> int:
         if self.scan_mode == "bscan_doppler":
-            return 1
+            return self.n_y
         if self.scan_mode == "bm_scan_octa":
-            return max(2, self.n_bscan_repeats)
+            return self.n_y * max(2, self.n_bscan_repeats)
         return self.n_y * self.n_bscan_repeats
 
 
@@ -205,18 +207,20 @@ def _default_layers() -> list[TissueLayerConfig]:
             thickness_um=110.0,
             n_medium=1.40,
             mu_a_mm_inv=0.08,
-            particle_diameter_um=1.8,
-            particle_n=1.54,
-            number_density_um3=3.0e-4,
+            particle_diameter_um=0.8,
+            particle_n=1.50,
+            number_density_um3=5.0e-3,
+            mu_s_override_mm_inv=4.5,
         ),
         TissueLayerConfig(
             name="Dermis",
             thickness_um=690.0,
             n_medium=1.38,
             mu_a_mm_inv=0.04,
-            particle_diameter_um=2.5,
-            particle_n=1.52,
-            number_density_um3=1.8e-4,
+            particle_diameter_um=1.0,
+            particle_n=1.48,
+            number_density_um3=3.5e-3,
+            mu_s_override_mm_inv=3.2,
         ),
     ]
 
@@ -314,7 +318,7 @@ class FlowConfig(BaseModel):
     blood_particle_diameter_um: float = Field(6.0, gt=0.2, le=20.0)
     blood_particle_n: float = Field(1.42, ge=1.0, le=2.5)
     blood_n_medium: float = Field(1.36, ge=1.0, le=2.0)
-    blood_density_um3: float = Field(5.0e-4, ge=0.0)
+    blood_density_um3: float = Field(4.0e-3, ge=0.0)
     blood_mu_a_mm_inv: float = Field(0.4, ge=0.0)
     blood_mu_s_override_mm_inv: float | None = Field(None, ge=0.0)
     blood_g_override: float | None = Field(None, ge=-0.99, le=0.99)
@@ -353,8 +357,8 @@ class EngineConfig(BaseModel):
     separate_ss_ms: bool = False
     seed: int = 42
     n_threads: int = Field(0, ge=0, le=256)
-    max_static_particles: int = Field(120_000, ge=1000, le=5_000_000)
-    max_dynamic_particles: int = Field(60_000, ge=1000, le=2_000_000)
+    max_static_particles: int = Field(1_500_000, ge=1000, le=10_000_000)
+    max_dynamic_particles: int = Field(300_000, ge=1000, le=3_000_000)
 
 
 class ReconConfig(BaseModel):
@@ -403,12 +407,12 @@ class SimulationConfig(BaseModel):
         return text
 
     @classmethod
-    def from_yaml(cls, path: str | Path) -> "SimulationConfig":
+    def from_yaml(cls, path: str | Path) -> SimulationConfig:
         data = yaml.safe_load(Path(path).read_text(encoding="utf-8"))
         return cls.model_validate(data)
 
     @classmethod
-    def from_json(cls, path_or_text: str | Path) -> "SimulationConfig":
+    def from_json(cls, path_or_text: str | Path) -> SimulationConfig:
         if isinstance(path_or_text, Path):
             return cls.model_validate_json(path_or_text.read_text(encoding="utf-8"))
         text = str(path_or_text)

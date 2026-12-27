@@ -4,7 +4,7 @@ source:
   bandwidth_fwhm_nm: 100.0
   spectral_shape: gaussian
   super_gaussian_order: 2.0
-  n_k: 256
+  n_k: 512
   sampling_domain: k_linear
   rolloff_db_per_mm: 6.0
   dispersion_beta2_fs2: 0.0
@@ -28,7 +28,6 @@ optics:
   n_bscan_repeats: 1
   inter_bscan_dt_s: 0.005
   n_y: 16
-  fov_y_um: 520.0
   flyback_duty_cycle: 0.8
 tissue:
   grid_shape:
@@ -45,19 +44,19 @@ tissue:
     thickness_um: 110.0
     n_medium: 1.4
     mu_a_mm_inv: 0.08
-    particle_diameter_um: 1.8
-    particle_n: 1.54
-    number_density_um3: 0.0003
-    mu_s_override_mm_inv: null
+    particle_diameter_um: 0.8
+    particle_n: 1.5
+    number_density_um3: 0.005
+    mu_s_override_mm_inv: 4.5
     g_override: null
   - name: Dermis
     thickness_um: 690.0
     n_medium: 1.38
     mu_a_mm_inv: 0.04
-    particle_diameter_um: 2.5
-    particle_n: 1.52
-    number_density_um3: 0.00018
-    mu_s_override_mm_inv: null
+    particle_diameter_um: 1.0
+    particle_n: 1.48
+    number_density_um3: 0.0035
+    mu_s_override_mm_inv: 3.2
     g_override: null
   heterogeneity_level: 0.35
   heterogeneity_corr_um: 30.0
@@ -67,7 +66,7 @@ flow:
   blood_particle_diameter_um: 6.0
   blood_particle_n: 1.42
   blood_n_medium: 1.36
-  blood_density_um3: 0.001
+  blood_density_um3: 0.004
   blood_mu_a_mm_inv: 0.45
   blood_mu_s_override_mm_inv: 6.0
   blood_g_override: 0.92
@@ -151,8 +150,8 @@ engine:
   separate_ss_ms: false
   seed: 7
   n_threads: 0
-  max_static_particles: 120000
-  max_dynamic_particles: 60000
+  max_static_particles: 1500000
+  max_dynamic_particles: 300000
 recon:
   window: hann
   zero_pad_factor: 2

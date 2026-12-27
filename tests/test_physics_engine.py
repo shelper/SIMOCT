@@ -2,18 +2,17 @@
 
 from __future__ import annotations
 
-import math
-
 import numpy as np
 
 from octsim.config import ExplicitVesselConfig, get_preset
 from octsim.io import run_simulation
-from octsim.phantom import build_phantom
 from octsim.recon import correct_bulk_phase, reconstruct_oct
 
 
 def test_mirror_depth_and_axial_resolution():
     cfg = get_preset("doppler_tilted_vessels")
+    cfg.optics.scan_mode = "bscan_doppler"
+    cfg.optics.n_y = 1
     cfg.source.n_k = 1024
     cfg.source.snr_db = 120.0
     cfg.source.sampling_domain = "k_linear"
@@ -46,6 +45,8 @@ def test_mirror_depth_and_axial_resolution():
 
 def test_tilted_vessel_exact_doppler_phase_and_reversal():
     cfg = get_preset("doppler_tilted_vessels")
+    cfg.optics.scan_mode = "bscan_doppler"
+    cfg.optics.n_y = 1
     cfg.engine.max_scattering_order = 1
     cfg.engine.include_fresnel_interfaces = False
     cfg.source.snr_db = 120.0
@@ -78,6 +79,8 @@ def test_tilted_vessel_exact_doppler_phase_and_reversal():
 
 def test_transverse_vessel_zero_mean_phase_and_decorrelation():
     cfg = get_preset("doppler_tilted_vessels")
+    cfg.optics.scan_mode = "bscan_doppler"
+    cfg.optics.n_y = 1
     cfg.engine.max_scattering_order = 1
     cfg.engine.include_fresnel_interfaces = False
     cfg.source.snr_db = 120.0
@@ -116,6 +119,8 @@ def test_transverse_vessel_zero_mean_phase_and_decorrelation():
 
 def test_multiple_scattering_nonzero_and_below_ss():
     cfg = get_preset("doppler_tilted_vessels")
+    cfg.optics.scan_mode = "bscan_doppler"
+    cfg.optics.n_y = 1
     cfg.optics.n_alines = 64
     cfg.engine.n_photons_per_aline = 250
     cfg.engine.max_scattering_order = 6
@@ -130,6 +135,8 @@ def test_multiple_scattering_nonzero_and_below_ss():
 
 def test_motion_artifact_injection_and_bulk_correction():
     cfg = get_preset("doppler_tilted_vessels")
+    cfg.optics.scan_mode = "bscan_doppler"
+    cfg.optics.n_y = 1
     cfg.optics.n_alines = 256
     cfg.engine.n_photons_per_aline = 200
     cfg.engine.max_scattering_order = 1
@@ -142,6 +149,7 @@ def test_motion_artifact_injection_and_bulk_correction():
 
     res, _ = run_simulation(cfg)
     c_raw = res.complex_oct[0]
+
     from octsim.recon.flow import _robust_rotation
 
     raw_inc = _robust_rotation(c_raw[:, :-1], c_raw[:, 1:])
@@ -155,6 +163,8 @@ def test_motion_artifact_injection_and_bulk_correction():
 
 def test_lambda_linear_resampling_and_dispersion_compensation():
     cfg = get_preset("doppler_tilted_vessels")
+    cfg.optics.scan_mode = "bscan_doppler"
+    cfg.optics.n_y = 1
     cfg.source.sampling_domain = "lambda_linear"
     cfg.source.n_k = 512
     cfg.source.snr_db = 120.0
@@ -186,6 +196,8 @@ def test_simulation_progress_monotonic_and_cancel():
     from octsim.io import SimulationCancelled
 
     cfg = get_preset("doppler_tilted_vessels")
+    cfg.optics.scan_mode = "bscan_doppler"
+    cfg.optics.n_y = 1
     cfg.source.n_k = 128
     cfg.optics.n_alines = 64
     cfg.engine.n_photons_per_aline = 64
@@ -198,10 +210,79 @@ def test_simulation_progress_monotonic_and_cancel():
     assert fracs[0] < 0.2
     assert any(0.15 < f < 0.95 for f in fracs)
     assert fracs[-1] == 1.0
-    assert all(a <= b for a, b in zip(fracs, fracs[1:]))
+    assert all(a <= b for a, b in zip(fracs, fracs[1:], strict=False))
     assert res.flow_volume is not None
 
     cancel = threading.Event()
     cancel.set()
     with pytest.raises(SimulationCancelled):
         run_simulation(cfg, cancel_event=cancel)
+
+
+def test_dense_tissue_speckle_fill_fraction():
+    cfg = get_preset("doppler_tilted_vessels")
+    cfg.optics.scan_mode = "bscan_doppler"
+    cfg.optics.n_y = 1
+    cfg.source.n_k = 256
+    cfg.optics.n_alines = 128
+    cfg.engine.max_scattering_order = 1
+    cfg.engine.include_fresnel_interfaces = False
+    cfg.source.snr_db = 80.0
+    res, _ = run_simulation(cfg)
+
+    gt = res.ground_truth_for_bscan(0)
+    dermis = gt["tissue_labels"] == 2
+    assert int(np.sum(dermis)) > 500
+    s_db = res.structure_db[0]
+    fill_frac = float(np.mean(s_db[dermis] > -40.0))
+    assert fill_frac > 0.70, f"Tissue dermis speckle too sparse: fill_frac={fill_frac:.3f}"
+    # Fully developed speckle contrast (std/mean of linear amplitude in dermis)
+    amp = np.abs(res.complex_oct[0])[dermis]
+    contrast = float(np.std(amp) / max(float(np.mean(amp)), 1e-12))
+    assert 0.25 < contrast < 1.5, f"Unrealistic speckle contrast: {contrast:.3f}"
+
+
+def test_cscan_3d_varies_across_y_for_all_modes():
+    for mode in ("bscan_doppler", "cscan_3d"):
+        cfg = get_preset("doppler_tilted_vessels")
+        cfg.source.n_k = 512
+        cfg.optics.scan_mode = mode  # type: ignore[assignment]
+        cfg.optics.n_alines = 48
+        cfg.optics.n_y = 4
+        cfg.engine.n_photons_per_aline = 32
+        cfg.engine.max_scattering_order = 1
+
+        res, ph = run_simulation(cfg)
+        assert res.complex_oct.shape == (4, 513, 48)
+        half_y = 0.5 * ph.shape[1] * ph.voxel_size_um[1]
+        np.testing.assert_allclose(res.y_um, np.linspace(-half_y, half_y, 4))
+        for b in range(1, 4):
+            diff_db = float(np.mean(np.abs(res.structure_db[b] - res.structure_db[0])))
+            assert diff_db > 1.0, f"mode={mode} B-scan {b} matches B-scan 0 (diff={diff_db:.3f} dB)"
+        # Tilted vessels shift depth with Y -> ground truth vessel masks must differ across Y
+        assert int(np.sum(res.gt_vessel_mask[0] != res.gt_vessel_mask[-1])) > 0
+
+
+def test_default_3d_presets_produce_distinct_y_bscans():
+    for name in (
+        "doppler_tilted_vessels",
+        "stochastic_microvasculature",
+        "vascular_tree_3d_cscan",
+        "retinal_840nm",
+    ):
+        cfg = get_preset(name)
+        assert cfg.optics.scan_mode == "cscan_3d", f"{name} should default to cscan_3d"
+        assert cfg.optics.n_y > 1, f"{name} should default to n_y > 1"
+
+    cfg = get_preset("doppler_tilted_vessels")
+    # Preserve default scan_mode, n_y, n_k (for full depth range); trim only A-lines/photons
+    cfg.source.n_k = 512
+    cfg.optics.n_alines = 48
+    cfg.engine.n_photons_per_aline = 32
+    cfg.engine.max_scattering_order = 1
+
+    res, _ = run_simulation(cfg)
+    assert res.complex_oct.shape[0] == 16
+    diff_db = float(np.mean(np.abs(res.structure_db[0] - res.structure_db[-1])))
+    assert diff_db > 1.0, f"Default doppler_tilted_vessels B-scans do not differ across Y (diff={diff_db:.3f} dB)"
+    assert int(np.sum(res.gt_vessel_mask[0] != res.gt_vessel_mask[-1])) > 0
