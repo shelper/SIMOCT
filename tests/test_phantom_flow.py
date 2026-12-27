@@ -123,3 +123,45 @@ def test_swc_json_and_labeled_volume_importers(tmp_path):
     assert ph.shape == (40, 20, 40)
     assert np.sum(ph.labels == BLOOD_LABEL) == int(np.sum(vol == 5))
     assert np.max(ph.velocity_um_s[2]) == 3000.0
+
+
+def test_stochastic_and_tree_vessels_never_overlap():
+    from octsim.phantom.vessels import generate_stochastic_vessels, segment_distance_3d
+
+    # Stochastic vessels (including layered_depth mode) must never overlap in 3D
+    cfg_s = get_preset("stochastic_microvasculature")
+    cfg_s.flow.stochastic.location_dist = "layered_depth"
+    cfg_s.flow.stochastic.n_vessels = 10
+    rng_s = np.random.default_rng(123)
+    segs_s = generate_stochastic_vessels(
+        cfg_s.flow.stochastic, (-550.0, -180.0, 80.0), (550.0, 180.0, 710.0), rng_s
+    )
+    assert len(segs_s) >= 2
+    for i in range(len(segs_s)):
+        for j in range(i + 1, len(segs_s)):
+            d = segment_distance_3d(segs_s[i].p0_um, segs_s[i].p1_um, segs_s[j].p0_um, segs_s[j].p1_um)
+            min_ok = segs_s[i].radius_um + segs_s[i].wall_um + segs_s[j].radius_um + segs_s[j].wall_um
+            assert d >= min_ok - 1e-6, f"Stochastic vessels {i} and {j} overlap: d={d:.2f} < {min_ok:.2f}"
+
+    # Branching vascular tree: non-adjacent segments must never overlap
+    cfg_t = get_preset("vascular_tree_3d_cscan")
+    cfg_t.flow.tree.max_depth = 3
+    rng_t = np.random.default_rng(7)
+    segs_t = generate_vascular_tree(
+        cfg_t.flow.tree, (-450.0, -320.0, 80.0), (450.0, 320.0, 600.0), rng_t
+    )
+    assert len(segs_t) >= 6
+    for i in range(len(segs_t)):
+        for j in range(i + 1, len(segs_t)):
+            # Skip segments that share a junction vertex (parent-child or sibling root junction)
+            shared_vertex = (
+                np.linalg.norm(segs_t[i].p0_um - segs_t[j].p0_um) < 1e-3
+                or np.linalg.norm(segs_t[i].p1_um - segs_t[j].p0_um) < 1e-3
+                or np.linalg.norm(segs_t[i].p0_um - segs_t[j].p1_um) < 1e-3
+                or np.linalg.norm(segs_t[i].p1_um - segs_t[j].p1_um) < 1e-3
+            )
+            if shared_vertex:
+                continue
+            d = segment_distance_3d(segs_t[i].p0_um, segs_t[i].p1_um, segs_t[j].p0_um, segs_t[j].p1_um)
+            min_ok = segs_t[i].radius_um + segs_t[i].wall_um + segs_t[j].radius_um + segs_t[j].wall_um
+            assert d >= min_ok - 1e-6, f"Tree segments {i} and {j} overlap: d={d:.2f} < {min_ok:.2f}"

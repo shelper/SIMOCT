@@ -433,9 +433,17 @@ def build_phantom(cfg: SimulationConfig) -> Phantom3D:
         if cfg.flow.explicit_vessels:
             segments.extend(build_explicit_vessels(cfg.flow.explicit_vessels))
         if cfg.flow.stochastic.enabled:
-            segments.extend(generate_stochastic_vessels(cfg.flow.stochastic, box_min, box_max, rng))
+            segments.extend(
+                generate_stochastic_vessels(
+                    cfg.flow.stochastic, box_min, box_max, rng, existing_segments=segments
+                )
+            )
         if cfg.flow.tree.enabled:
-            segments.extend(generate_vascular_tree(cfg.flow.tree, box_min, box_max, rng))
+            segments.extend(
+                generate_vascular_tree(
+                    cfg.flow.tree, box_min, box_max, rng, existing_segments=segments
+                )
+            )
         if ext.enabled and ext.path:
             if ext.kind == "centerline_swc":
                 segments.extend(

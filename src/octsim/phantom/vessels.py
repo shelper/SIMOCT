@@ -65,6 +65,71 @@ def _orthonormal_basis(u: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     return e1, e2
 
 
+def segment_distance_3d(
+    a0: np.ndarray,
+    a1: np.ndarray,
+    b0: np.ndarray,
+    b1: np.ndarray,
+) -> float:
+    """Exact minimum Euclidean distance between 3D line segments [a0, a1] and [b0, b1]."""
+    d1 = a1 - a0
+    d2 = b1 - b0
+    r = a0 - b0
+    a = float(np.dot(d1, d1))
+    e = float(np.dot(d2, d2))
+    f = float(np.dot(d2, r))
+    eps = 1e-12
+
+    if a <= eps and e <= eps:
+        return float(np.linalg.norm(a0 - b0))
+    if a <= eps:
+        s = 0.0
+        t = float(np.clip(f / e, 0.0, 1.0))
+    else:
+        c = float(np.dot(d1, r))
+        if e <= eps:
+            t = 0.0
+            s = float(np.clip(-c / a, 0.0, 1.0))
+        else:
+            b = float(np.dot(d1, d2))
+            denom = a * e - b * b
+            if denom > eps:
+                s = float(np.clip((b * f - c * e) / denom, 0.0, 1.0))
+            else:
+                s = 0.0
+            t = (b * s + f) / e
+            if t < 0.0:
+                t = 0.0
+                s = float(np.clip(-c / a, 0.0, 1.0))
+            elif t > 1.0:
+                t = 1.0
+                s = float(np.clip((b - c) / a, 0.0, 1.0))
+
+    c1 = a0 + d1 * s
+    c2 = b0 + d2 * t
+    return float(np.linalg.norm(c1 - c2))
+
+
+def segments_collide(
+    p0: np.ndarray,
+    p1: np.ndarray,
+    outer_r: float,
+    existing: list[VesselSegment],
+    *,
+    ignore_indices: set[int] | None = None,
+    clearance_um: float = 4.0,
+) -> bool:
+    """Return True if segment [p0, p1] (with outer radius) overlaps any non-ignored segment."""
+    ign = ignore_indices or set()
+    for idx, seg in enumerate(existing):
+        if idx in ign:
+            continue
+        min_dist = outer_r + seg.radius_um + seg.wall_um + clearance_um
+        if segment_distance_3d(p0, p1, seg.p0_um, seg.p1_um) < min_dist:
+            return True
+    return False
+
+
 def sample_von_mises_fisher(
     mean_dir: np.ndarray,
     kappa: float,
@@ -135,63 +200,67 @@ def generate_stochastic_vessels(
     box_min_um: tuple[float, float, float],
     box_max_um: tuple[float, float, float],
     rng: np.random.Generator,
+    existing_segments: list[VesselSegment] | None = None,
 ) -> list[VesselSegment]:
-    """Generate a random population of 3D vessels with specified distributions."""
+    """Generate a random population of non-overlapping 3D vessels with specified distributions."""
     if not cfg.enabled or cfg.n_vessels <= 0:
         return []
 
-    x0, y0, _ = box_min_um
-    x1, y1, _ = box_max_um
+    x0, y0, z_box_min = box_min_um
+    x1, y1, z_box_max = box_max_um
     pad_x = 0.08 * (x1 - x0)
     z_lo, z_hi = cfg.depth_range_um
     radii = _sample_radii(cfg, rng)
 
-    centers: list[np.ndarray] = []
-    max_attempts = cfg.n_vessels * 60
+    mean_dir = _unit_dir_from_angles(cfg.mean_doppler_deg, cfg.mean_azimuth_deg)
+    seg_len = max(250.0, 0.9 * (y1 - y0))
+    half = 0.5 * seg_len
+    ref_r = float(np.median(radii))
+
+    all_segs: list[VesselSegment] = list(existing_segments or [])
+    segments: list[VesselSegment] = []
+
+    def _sample_orientation() -> np.ndarray:
+        if cfg.orientation_dist == "fixed":
+            return mean_dir.copy()
+        if cfg.orientation_dist == "uniform_range":
+            th = float(rng.uniform(*cfg.doppler_angle_range_deg))
+            ph = float(rng.uniform(-180.0, 180.0))
+            return _unit_dir_from_angles(th, ph)
+        if cfg.orientation_dist == "von_mises_fisher":
+            return sample_von_mises_fisher(mean_dir, cfg.vmf_kappa, rng)
+        if cfg.orientation_dist == "isotropic_3d":
+            v = rng.standard_normal(3)
+            return v / max(np.linalg.norm(v), 1e-12)
+        raise ValueError(f"Unknown orientation_dist: {cfg.orientation_dist}")
+
+    max_attempts = cfg.n_vessels * 150
     attempts = 0
-    while len(centers) < cfg.n_vessels and attempts < max_attempts:
+    while len(segments) < cfg.n_vessels and attempts < max_attempts:
         attempts += 1
+        r = float(radii[len(segments)])
+        outer_r = r * (1.0 + cfg.wall_ratio)
         cx = float(rng.uniform(x0 + pad_x, x1 - pad_x))
         cy = float(rng.uniform(0.35 * y0, 0.35 * y1))
         if cfg.location_dist == "layered_depth":
             cz = float(np.clip(rng.normal(cfg.depth_mean_um, cfg.depth_std_um), z_lo, z_hi))
         else:
             cz = float(rng.uniform(z_lo, z_hi))
-        cand = np.array([cx, cy, cz], dtype=np.float64)
+        c = np.array([cx, cy, cz], dtype=np.float64)
+        u = _sample_orientation()
+        p0 = c - half * u
+        p1 = c + half * u
+        # Clip ends softly inside tissue depth bounds
+        z_min_c = min(z_box_min, z_lo)
+        z_max_c = max(z_box_max, z_hi)
+        p0[2] = float(np.clip(p0[2], z_min_c + outer_r, z_max_c - outer_r))
+        p1[2] = float(np.clip(p1[2], z_min_c + outer_r, z_max_c - outer_r))
+        if np.linalg.norm(p1 - p0) < 20.0:
+            continue
 
-        if cfg.location_dist == "poisson_disk" and centers:
-            r_new = radii[len(centers)]
-            ok = True
-            for i_prev, prev in enumerate(centers):
-                dist_xz = math.hypot(cand[0] - prev[0], cand[2] - prev[2])
-                min_sep = 1.25 * (r_new + radii[i_prev]) * (1.0 + cfg.wall_ratio)
-                if dist_xz < min_sep:
-                    ok = False
-                    break
-            if not ok:
-                continue
-        centers.append(cand)
-
-    mean_dir = _unit_dir_from_angles(cfg.mean_doppler_deg, cfg.mean_azimuth_deg)
-    seg_len = max(250.0, 0.9 * (y1 - y0))
-    ref_r = float(np.median(radii))
-    segments: list[VesselSegment] = []
-
-    for i, c in enumerate(centers):
-        r = float(radii[i])
-        if cfg.orientation_dist == "fixed":
-            u = mean_dir.copy()
-        elif cfg.orientation_dist == "uniform_range":
-            th = float(rng.uniform(*cfg.doppler_angle_range_deg))
-            ph = float(rng.uniform(-180.0, 180.0))
-            u = _unit_dir_from_angles(th, ph)
-        elif cfg.orientation_dist == "von_mises_fisher":
-            u = sample_von_mises_fisher(mean_dir, cfg.vmf_kappa, rng)
-        elif cfg.orientation_dist == "isotropic_3d":
-            v = rng.standard_normal(3)
-            u = v / max(np.linalg.norm(v), 1e-12)
-        else:
-            raise ValueError(f"Unknown orientation_dist: {cfg.orientation_dist}")
+        # Enforce exact 3D non-overlap across ALL location distributions
+        if segments_collide(p0, p1, outer_r, all_segs, clearance_um=4.0):
+            continue
 
         if cfg.velocity_dist == "fixed":
             v_mm_s = cfg.velocity_mean_mm_s
@@ -205,27 +274,25 @@ def generate_stochastic_vessels(
             mu = math.log(max(cfg.velocity_mean_mm_s, 1e-6)) - 0.5 * sig2
             v_mm_s = float(rng.lognormal(mu, math.sqrt(sig2)))
         elif cfg.velocity_dist == "murray_coupled":
-            # For Murray's law Q ~ R^3 and Q ~ v * R^2 => v ~ R
             jitter = float(rng.uniform(0.85, 1.15))
             v_mm_s = cfg.velocity_mean_mm_s * (r / max(ref_r, 1.0)) * jitter
         else:
             raise ValueError(f"Unknown velocity_dist: {cfg.velocity_dist}")
 
-        # Randomly alternate flow direction sign for realistic arteries/veins
         if rng.random() < 0.5:
             v_mm_s = -v_mm_s
 
-        half = 0.5 * seg_len
-        segments.append(
-            VesselSegment(
-                p0_um=c - half * u,
-                p1_um=c + half * u,
-                radius_um=r,
-                wall_um=r * cfg.wall_ratio,
-                v_peak_um_s=v_mm_s * 1e3,
-                profile_power=cfg.profile_power,
-            )
+        seg = VesselSegment(
+            p0_um=p0,
+            p1_um=p1,
+            radius_um=r,
+            wall_um=r * cfg.wall_ratio,
+            v_peak_um_s=v_mm_s * 1e3,
+            profile_power=cfg.profile_power,
         )
+        segments.append(seg)
+        all_segs.append(seg)
+
     return segments
 
 
@@ -234,8 +301,9 @@ def generate_vascular_tree(
     box_min_um: tuple[float, float, float],
     box_max_um: tuple[float, float, float],
     rng: np.random.Generator,
+    existing_segments: list[VesselSegment] | None = None,
 ) -> list[VesselSegment]:
-    """Generate a procedural 3D Murray's-law branching vascular centerline tree.
+    """Generate a non-overlapping procedural 3D Murray's-law branching vascular centerline tree.
 
     Enforces Murray's law R_parent^m = R_left^m + R_right^m and volumetric flow
     conservation Q_parent = Q_left + Q_right (for Poiseuille: Q = 0.5 * pi * R^2 * v_peak).
@@ -246,7 +314,19 @@ def generate_vascular_tree(
     bmin = np.array(box_min_um, dtype=np.float64)
     bmax = np.array(box_max_um, dtype=np.float64)
     m_exp = cfg.murray_exponent
+    all_existing: list[VesselSegment] = list(existing_segments or [])
     segments: list[VesselSegment] = []
+
+    def _clip_point(pt: np.ndarray, radius: float) -> np.ndarray:
+        margin = max(radius * 1.5, 25.0)
+        return np.array(
+            [
+                float(np.clip(pt[0], bmin[0] + margin, bmax[0] - margin)),
+                float(np.clip(pt[1], bmin[1] + margin, bmax[1] - margin)),
+                float(np.clip(pt[2], bmin[2] + margin, bmax[2] - margin)),
+            ],
+            dtype=np.float64,
+        )
 
     def _grow(
         start: np.ndarray,
@@ -255,40 +335,76 @@ def generate_vascular_tree(
         v_peak_um_s: float,
         length: float,
         depth: int,
-    ) -> None:
+        parent_idx: int | None = None,
+        sibling_idx: int | None = None,
+    ) -> int | None:
         u = direction / max(np.linalg.norm(direction), 1e-12)
-        n_sub = 3 if cfg.tortuosity > 0.0 else 1
+        outer_r = radius * (1.0 + cfg.wall_ratio)
+        # Keep each sub-segment longer than 2*outer_r so consecutive segments of a thick trunk
+        # never falsely collide with each other when tortuosity is enabled.
+        n_sub = max(1, min(3, int(length / max(2.2 * outer_r, 40.0)))) if cfg.tortuosity > 0.0 else 1
         sub_len = length / n_sub
         cur = start.copy()
         cur_u = u.copy()
+        first_idx: int | None = None
+        prev_idx: int | None = parent_idx
 
-        for _ in range(n_sub):
-            if cfg.tortuosity > 0.0:
-                jitter = rng.standard_normal(3) * cfg.tortuosity * 0.45
-                cur_u = cur_u + jitter
-                cur_u /= max(np.linalg.norm(cur_u), 1e-12)
-            nxt = cur + sub_len * cur_u
-            # Gently steer away from vertical boundaries so tree stays inside tissue
-            margin = max(radius * 1.5, 25.0)
-            nxt[0] = float(np.clip(nxt[0], bmin[0] + margin, bmax[0] - margin))
-            nxt[1] = float(np.clip(nxt[1], bmin[1] + margin, bmax[1] - margin))
-            nxt[2] = float(np.clip(nxt[2], bmin[2] + margin, bmax[2] - margin))
-            if np.linalg.norm(nxt - cur) < 5.0:
-                return
-            segments.append(
-                VesselSegment(
-                    p0_um=cur.copy(),
-                    p1_um=nxt.copy(),
-                    radius_um=radius,
-                    wall_um=radius * cfg.wall_ratio,
-                    v_peak_um_s=v_peak_um_s,
-                    profile_power=cfg.profile_power,
-                )
+        for sub_i in range(n_sub):
+            ignore: set[int] = set()
+            if sub_i == 0:
+                if parent_idx is not None:
+                    ignore.add(parent_idx)
+                if sibling_idx is not None:
+                    ignore.add(sibling_idx)
+            elif prev_idx is not None:
+                ignore.add(prev_idx)
+
+            chosen_nxt: np.ndarray | None = None
+            chosen_u: np.ndarray | None = None
+            n_tries = 12 if cfg.tortuosity > 0.0 else 1
+            for t_i in range(n_tries):
+                if t_i == 0:
+                    cand_u = cur_u.copy()
+                    if cfg.tortuosity > 0.0:
+                        jitter = rng.standard_normal(3) * cfg.tortuosity * 0.45
+                        cand_u = cand_u + jitter
+                        cand_u /= max(np.linalg.norm(cand_u), 1e-12)
+                else:
+                    jitter = rng.standard_normal(3) * max(cfg.tortuosity, 0.25) * 0.65
+                    cand_u = cur_u + jitter
+                    cand_u /= max(np.linalg.norm(cand_u), 1e-12)
+                nxt = _clip_point(cur + sub_len * cand_u, radius)
+                if np.linalg.norm(nxt - cur) < 5.0:
+                    continue
+                if not segments_collide(
+                    cur, nxt, outer_r, all_existing, ignore_indices=ignore, clearance_um=3.0
+                ):
+                    chosen_nxt = nxt
+                    chosen_u = cand_u
+                    break
+
+            if chosen_nxt is None or chosen_u is None:
+                break
+
+            seg = VesselSegment(
+                p0_um=cur.copy(),
+                p1_um=chosen_nxt.copy(),
+                radius_um=radius,
+                wall_um=radius * cfg.wall_ratio,
+                v_peak_um_s=v_peak_um_s,
+                profile_power=cfg.profile_power,
             )
-            cur = nxt
+            seg_idx = len(all_existing)
+            all_existing.append(seg)
+            segments.append(seg)
+            if first_idx is None:
+                first_idx = seg_idx
+            prev_idx = seg_idx
+            cur = chosen_nxt
+            cur_u = chosen_u
 
-        if depth <= 0 or radius < 5.0:
-            return
+        if first_idx is None or prev_idx is None or depth <= 0 or radius < 5.0:
+            return first_idx
 
         # Asymmetric Murray split ratio alpha in [0.38, 0.62]
         frac_l = float(rng.uniform(0.38, 0.62))
@@ -300,20 +416,49 @@ def generate_vascular_tree(
         v_l = (q_parent * frac_l) / max(r_l**2, 1e-9)
         v_r = (q_parent * frac_r) / max(r_r**2, 1e-9)
 
-        # Build bifurcation plane with random roll around parent axis
-        e1, e2 = _orthonormal_basis(cur_u)
-        roll = float(rng.uniform(0.0, 2.0 * math.pi))
-        plane_perp = math.cos(roll) * e1 + math.sin(roll) * e2
-
-        ang_l = math.radians(cfg.branch_angle_deg * float(rng.uniform(0.8, 1.25)))
-        ang_r = math.radians(cfg.branch_angle_deg * float(rng.uniform(0.8, 1.25)))
-        dir_l = math.cos(ang_l) * cur_u + math.sin(ang_l) * plane_perp
-        dir_r = math.cos(ang_r) * cur_u - math.sin(ang_r) * plane_perp
-
         len_l = length * float(rng.uniform(0.72, 0.92))
         len_r = length * float(rng.uniform(0.72, 0.92))
-        _grow(cur, dir_l, r_l, v_l, len_l, depth - 1)
-        _grow(cur, dir_r, r_r, v_r, len_r, depth - 1)
+        ang_l = math.radians(max(cfg.branch_angle_deg * float(rng.uniform(0.8, 1.25)), 18.0))
+        ang_r = math.radians(max(cfg.branch_angle_deg * float(rng.uniform(0.8, 1.25)), 18.0))
+        ang_l = min(ang_l, math.radians(75.0))
+        ang_r = min(ang_r, math.radians(75.0))
+
+        e1, e2 = _orthonormal_basis(cur_u)
+        base_roll = float(rng.uniform(0.0, 2.0 * math.pi))
+        chosen_dirs: tuple[np.ndarray, np.ndarray] | None = None
+        outer_l = r_l * (1.0 + cfg.wall_ratio)
+        outer_r_d = r_r * (1.0 + cfg.wall_ratio)
+        n_sub_l = max(1, min(3, int(len_l / max(2.2 * outer_l, 40.0)))) if cfg.tortuosity > 0.0 else 1
+        n_sub_r = max(1, min(3, int(len_r / max(2.2 * outer_r_d, 40.0)))) if cfg.tortuosity > 0.0 else 1
+        probe_len_l = len_l / n_sub_l
+        probe_len_r = len_r / n_sub_r
+        ignore_parent = {prev_idx}
+
+        for r_try in range(12):
+            roll = base_roll + r_try * (math.pi / 6.0)
+            plane_perp = math.cos(roll) * e1 + math.sin(roll) * e2
+            dl = math.cos(ang_l) * cur_u + math.sin(ang_l) * plane_perp
+            dr = math.cos(ang_r) * cur_u - math.sin(ang_r) * plane_perp
+            el = _clip_point(cur + probe_len_l * dl, r_l)
+            er = _clip_point(cur + probe_len_r * dr, r_r)
+            if np.linalg.norm(el - cur) < 5.0 or np.linalg.norm(er - cur) < 5.0:
+                continue
+            if np.linalg.norm(el - er) < 10.0:
+                continue
+            if segments_collide(cur, el, outer_l, all_existing, ignore_indices=ignore_parent, clearance_um=3.0):
+                continue
+            if segments_collide(cur, er, outer_r_d, all_existing, ignore_indices=ignore_parent, clearance_um=3.0):
+                continue
+            chosen_dirs = (dl, dr)
+            break
+
+        if chosen_dirs is None:
+            return first_idx
+
+        dl, dr = chosen_dirs
+        l_first = _grow(cur, dl, r_l, v_l, len_l, depth - 1, parent_idx=prev_idx, sibling_idx=None)
+        _grow(cur, dr, r_r, v_r, len_r, depth - 1, parent_idx=prev_idx, sibling_idx=l_first)
+        return first_idx
 
     root_pos = np.array(cfg.root_pos_um, dtype=np.float64)
     root_dir = np.array(cfg.root_dir, dtype=np.float64)
@@ -385,9 +530,8 @@ def _rasterize_segments_jit(
                     rx = px - (ax0 + t * ux)
                     ry = py - (ay0 + t * uy)
                     rz = pz - (az0 + t * uz)
-                    if rx * rx + ry * ry + rz * rz <= outer * outer:
-                        if labels[iz, iy, ix] != blood_label:
-                            labels[iz, iy, ix] = wall_label
+                    if rx * rx + ry * ry + rz * rz <= outer * outer and labels[iz, iy, ix] != blood_label:
+                        labels[iz, iy, ix] = wall_label
 
     # Pass 2: blood lumen and exact 3D laminar velocity vector
     for s in range(n_seg):
