@@ -5,7 +5,7 @@ from __future__ import annotations
 import contextlib
 import json
 import os
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from threading import Event
 from typing import TYPE_CHECKING
 
@@ -23,7 +23,7 @@ from octsim.recon.provider import (
 )
 
 if TYPE_CHECKING:
-    from octsim.phantom.scene import Phantom3D
+    from octsim.phantom.scene import PhantomPreview
     from octsim.simulation import SimulationResult
 
 
@@ -32,7 +32,14 @@ def _sim_config_fingerprint(cfg: SimulationConfig) -> str:
 
 
 def _phantom_config_fingerprint(cfg: SimulationConfig) -> str:
-    return json.dumps(cfg.model_dump(include={"tissue", "flow", "source"}), sort_keys=True)
+    fields = {
+        "tissue": True,
+        "flow": True,
+        "source": True,
+        "optics": {"surface_z_um"},
+        "engine": {"seed", "n_anchor_wavelengths"},
+    }
+    return json.dumps(cfg.model_dump(include=fields), sort_keys=True)
 
 
 class MainWindow(W.QMainWindow):
@@ -42,7 +49,7 @@ class MainWindow(W.QMainWindow):
     sim_finished = Signal(object, object)
     sim_cancelled = Signal()
     sim_failed = Signal(str)
-    phantom_ready = Signal(object)
+    phantom_ready = Signal(str, object, str)
     flow_ready = Signal(object)
     provider_status_ready = Signal(object, object)
     provider_offline = Signal(str)
@@ -54,8 +61,11 @@ class MainWindow(W.QMainWindow):
         self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="octsim")
         self._probe_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="octsim-probe")
         self._cancel = Event()
+        self._closed = False
+        self._startup_pending = True
+        self._preview_future: Future | None = None
         self._result: SimulationResult | None = None
-        self._phantom_obj: Phantom3D | None = None
+        self._phantom_obj: PhantomPreview | None = None
         self._recon_provider: ReconstructionProvider | None = None
         self._running = False
 
@@ -105,7 +115,7 @@ class MainWindow(W.QMainWindow):
         lay.addWidget(self.split, 1)
         self.setCentralWidget(body)
 
-        self.status_label = W.QLabel("Ready")
+        self.status_label = W.QLabel("Preparing preview…")
         self.progress_bar = W.QProgressBar()
         self.progress_bar.setRange(0, 100)
         self.progress_bar.setFixedWidth(220)
@@ -113,12 +123,21 @@ class MainWindow(W.QMainWindow):
         self.statusBar().addWidget(self.status_label, 1)
         self.statusBar().addPermanentWidget(self.progress_bar)
 
-        # Create the native VTK/PyVista interactor and build the initial phantom BEFORE
-        # win.show() so Qt6 Wayland maps the top-level window strictly once, already populated.
-        self.quad_view.vol3d_widget.ensure_plotter()
-        self.rebuild_phantom_preview(sync=True)
-        if os.environ.get("QT_QPA_PLATFORM") != "offscreen":
-            QTimer.singleShot(30, self.refresh_recon_provider)
+    def paintEvent(self, event) -> None:
+        super().paintEvent(event)
+        if self._startup_pending:
+            # Let Qt present the layout before import workers compete for the GIL.
+            self._startup_pending = False
+            QTimer.singleShot(0, self._start_preview)
+
+    def _start_preview(self) -> None:
+        if self._closed:
+            return
+        self.quad_view.vol3d_widget.preload(self._probe_executor)
+        if self._phantom_obj is None:
+            self.rebuild_phantom_preview()
+        if W.QApplication.platformName() != "offscreen":
+            self.refresh_recon_provider()
 
     def _build_toolbar(self, preset_name: str) -> W.QWidget:
         bar = W.QWidget()
@@ -220,7 +239,8 @@ class MainWindow(W.QMainWindow):
     def refresh_recon_provider(self) -> None:
         cfg = self.params.build_config()
         recon_cfg = cfg.recon.model_copy(deep=True)
-        self.status_label.setText(f"Connecting to recon provider '{recon_cfg.provider}'…")
+        if self._pending_phantom_fp is None:
+            self.status_label.setText(f"Connecting to recon provider '{recon_cfg.provider}'…")
 
         def _probe() -> None:
             prov = create_provider(recon_cfg)
@@ -231,13 +251,20 @@ class MainWindow(W.QMainWindow):
                     algs = prov.list_algorithms(timeout=2.0)
                 except Exception:
                     algs = []
-            self.set_recon_provider(prov)
-            self.provider_status_ready.emit(st, algs)
+            if self._closed:
+                prov.close()
+            else:
+                self.set_recon_provider(prov)
+                self.provider_status_ready.emit(st, algs)
 
         self._probe_executor.submit(_probe)
 
     def _on_provider_status_ready(self, status, algorithms) -> None:
+        if self._closed:
+            return
         self.params.set_provider_catalog(status, algorithms)
+        if self._running or self._pending_phantom_fp is not None:
+            return
         if status.connected:
             if status.provider_id == "none":
                 self.status_label.setText("Recon disabled — using local offline PSM fallback for Doppler.")
@@ -317,40 +344,45 @@ class MainWindow(W.QMainWindow):
         self._apply_loaded_config(get_preset(name))
 
     def rebuild_phantom_preview(self, sync: bool = False) -> None:
+        if self._closed or self._running:
+            return
         cfg = self.params.build_config()
         ph_fp = _phantom_config_fingerprint(cfg)
-        if sync:
-            from octsim.phantom import build_phantom
-
-            try:
-                self._pending_phantom_fp = ph_fp
-                ph = build_phantom(cfg)
-                self._on_phantom_ready(ph)
-            except Exception as exc:
-                self.status_label.setText(f"Phantom error: {exc}")
+        if not sync and ph_fp == self._pending_phantom_fp:
             return
-
-        if self._running:
-            return
+        if self._preview_future is not None:
+            self._preview_future.cancel()
         self._pending_phantom_fp = ph_fp
         self.status_label.setText("Building 3D phantom preview…")
 
         def _worker() -> None:
-            from octsim.phantom import build_phantom
-
             try:
-                ph = build_phantom(cfg)
-                self.phantom_ready.emit(ph)
+                from octsim.phantom.scene import build_phantom_preview
+
+                ph = build_phantom_preview(cfg)
             except Exception as exc:
-                self.sim_failed.emit(str(exc))
+                self.phantom_ready.emit(ph_fp, None, str(exc))
+            else:
+                self.phantom_ready.emit(ph_fp, ph, "")
 
-        self._executor.submit(_worker)
+        if sync:
+            _worker()
+        else:
+            self._preview_future = self._executor.submit(_worker)
 
-    def _on_phantom_ready(self, phantom) -> None:
+    def _on_phantom_ready(self, fingerprint: str, phantom, error: str) -> None:
+        if self._closed or fingerprint != self._pending_phantom_fp:
+            return
+        self._pending_phantom_fp = None
+        cfg = self.params.build_config()
+        if fingerprint != _phantom_config_fingerprint(cfg):
+            return
+        if error:
+            self.status_label.setText(f"Phantom error: {error}")
+            return
         self._phantom_obj = phantom
-        if self._pending_phantom_fp is not None:
-            self._last_phantom_fp = self._pending_phantom_fp
-        self.quad_view.set_phantom(phantom, source_cfg=self.params.build_config().source)
+        self._last_phantom_fp = fingerprint
+        self.quad_view.set_phantom(phantom, source_cfg=cfg.source)
         self.status_label.setText(
             f"Phantom ready: {phantom.shape}, {len(phantom.segments)} vessel segment(s)."
         )
@@ -360,7 +392,10 @@ class MainWindow(W.QMainWindow):
             return
         cfg = self.params.build_config()
         self._pending_sim_fp = _sim_config_fingerprint(cfg)
-        self._pending_phantom_fp = _phantom_config_fingerprint(cfg)
+        self._phantom_debounce.stop()
+        self._pending_phantom_fp = None
+        if self._preview_future is not None:
+            self._preview_future.cancel()
         self._cancel.clear()
         self._set_busy(True)
         self.progress_bar.setValue(0)
@@ -394,7 +429,7 @@ class MainWindow(W.QMainWindow):
         self._result = result
         self._phantom_obj = phantom
         self._last_sim_fp = self._pending_sim_fp or _sim_config_fingerprint(result.config)
-        self._last_phantom_fp = self._pending_phantom_fp or _phantom_config_fingerprint(result.config)
+        self._last_phantom_fp = _phantom_config_fingerprint(result.config)
         self._pending_sim_fp = None
         self._pending_phantom_fp = None
         self._sim_stale = False
@@ -517,6 +552,7 @@ class MainWindow(W.QMainWindow):
         self.status_label.setText(f"Exported dataset to {path}")
 
     def closeEvent(self, event) -> None:
+        self._closed = True
         self._cancel.set()
         self._phantom_debounce.stop()
         self.quad_view.cleanup()

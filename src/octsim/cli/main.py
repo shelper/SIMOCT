@@ -6,7 +6,6 @@ import argparse
 from pathlib import Path
 
 from octsim.config import ReconConfig, SimulationConfig, get_preset, list_presets
-from octsim.io import run_simulation, save_dataset_h5, save_dataset_npz
 from octsim.recon import create_provider, evaluate_flow_metrics, list_providers
 
 
@@ -58,6 +57,8 @@ def main(argv: list[str] | None = None) -> int:
         return gui_main()
 
     if args.cmd == "run":
+        from octsim.io import run_simulation, save_dataset_h5, save_dataset_npz
+
         if args.preset:
             cfg = get_preset(args.preset)
         elif args.config:

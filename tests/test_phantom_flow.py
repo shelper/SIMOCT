@@ -17,6 +17,18 @@ from octsim.phantom import (
     load_centerline_json,
     load_centerline_swc,
 )
+from octsim.phantom.scene import build_phantom_preview
+
+
+def test_preview_matches_full_scene_without_particle_cloud():
+    cfg = get_preset("doppler_tilted_vessels")
+    preview = build_phantom_preview(cfg)
+    scene = build_phantom(cfg)
+    assert not hasattr(preview, "scatterers")
+    assert scene.scatterers.static_pos_um.size > 0
+    for name in ("labels", "velocity_um_s", "heterogeneity", "dn_field"):
+        np.testing.assert_array_equal(getattr(preview, name), getattr(scene, name))
+    np.testing.assert_array_equal(preview.materials.mu_s_um_inv, scene.materials.mu_s_um_inv)
 
 
 def test_grf_heterogeneity_statistics():

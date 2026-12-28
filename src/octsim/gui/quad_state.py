@@ -10,7 +10,7 @@ from octsim.gui.volume3d import DOPPLER_CMAP, LABEL_CMAP
 
 if TYPE_CHECKING:
     from octsim.optics.spectrum import SpectrumGrid
-    from octsim.phantom.scene import Phantom3D
+    from octsim.phantom.scene import PhantomPreview
     from octsim.simulation import SimulationResult
 
 SIM_SIGNAL_OPTIONS = [
@@ -40,7 +40,7 @@ def axis_span(axis: np.ndarray) -> tuple[float, float]:
     return (lo, hi)
 
 
-def effective_tissue_index(result: SimulationResult, phantom: Phantom3D | None = None) -> float:
+def effective_tissue_index(result: SimulationResult, phantom: PhantomPreview | None = None) -> float:
     """Estimate mean tissue refractive index to convert OCT OPL depth to physical depth."""
     if phantom is not None:
         tissue_mask = phantom.labels > 0
@@ -56,7 +56,7 @@ def effective_tissue_index(result: SimulationResult, phantom: Phantom3D | None =
     return max(1.0, float(result.config.tissue.n_background))
 
 
-def sim_physical_z_um(result: SimulationResult, phantom: Phantom3D | None = None) -> np.ndarray:
+def sim_physical_z_um(result: SimulationResult, phantom: PhantomPreview | None = None) -> np.ndarray:
     """Convert simulated OCT optical-path depth axis ``z_opl_um`` to physical depth (µm)."""
     n_eff = effective_tissue_index(result, phantom)
     return result.z_opl_um / n_eff
@@ -113,7 +113,7 @@ def project_cscan(
 
 
 def compute_preview_interferogram(
-    phantom: Phantom3D,
+    phantom: PhantomPreview,
     spec: SpectrumGrid,
     ix: int,
     iy: int,
@@ -138,7 +138,7 @@ def compute_preview_interferogram(
 
 
 def extract_phantom_volume(
-    phantom: Phantom3D,
+    phantom: PhantomPreview,
     signal_name: str,
 ) -> tuple[np.ndarray, np.ndarray, tuple[float, float], bool, str | object, bool]:
     """Return ``(vol_zyx, pg_lut, levels, signed, pv_cmap, is_labels)`` from a 3D phantom."""

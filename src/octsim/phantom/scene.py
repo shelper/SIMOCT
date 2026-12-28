@@ -9,7 +9,6 @@ import numpy as np
 
 from octsim.config.schema import SimulationConfig
 from octsim.optics.mie import MieProperties, compute_mie_properties
-from octsim.optics.spectrum import build_spectrum_grid
 from octsim.phantom.importer import (
     load_centerline_json,
     load_centerline_swc,
@@ -68,8 +67,8 @@ class ScattererCloud:
 
 
 @dataclass
-class Phantom3D:
-    """Complete 3D virtual tissue, vascular tree, optics, and scatterer representation."""
+class PhantomPreview:
+    """Voxel and optical data shared by the workbench preview and full simulation."""
 
     labels: np.ndarray            # uint8 (Nz, Ny, Nx)
     velocity_um_s: np.ndarray     # float32 (3, Nz, Ny, Nx)
@@ -80,7 +79,6 @@ class Phantom3D:
     y_min_um: float
     segments: list[VesselSegment]
     materials: MaterialTable
-    scatterers: ScattererCloud
 
     @property
     def shape(self) -> tuple[int, int, int]:
@@ -99,8 +97,14 @@ class Phantom3D:
         return self.labels.shape[0] * self.voxel_size_um[0]
 
 
+@dataclass
+class Phantom3D(PhantomPreview):
+    """Complete Monte Carlo scene including individual scattering particles."""
+
+    scatterers: ScattererCloud
+
+
 def _build_material_table(cfg: SimulationConfig) -> MaterialTable:
-    spec = build_spectrum_grid(cfg.source)
     n_anchors = max(1, cfg.engine.n_anchor_wavelengths)
     if n_anchors == 1:
         anchor_wl = np.array([cfg.source.center_wavelength_um], dtype=np.float64)
@@ -164,7 +168,6 @@ def _build_material_table(cfg: SimulationConfig) -> MaterialTable:
     tt_anc[:, BLOOD_LABEL, :] = blood_mie.tt_params
     is_dyn[BLOOD_LABEL] = True
 
-    del spec
     return MaterialTable(
         n_medium=n_med,
         mu_a_um_inv=mu_a,
@@ -417,9 +420,10 @@ def advance_dynamic_particles(
     return np.ascontiguousarray(pos, dtype=np.float64), np.ascontiguousarray(vel, dtype=np.float64)
 
 
-def build_phantom(cfg: SimulationConfig) -> Phantom3D:
-    """Build complete 3D turbid tissue phantom, vascular geometry, Mie table, and scatterer cloud."""
-    rng = np.random.default_rng(cfg.engine.seed)
+def build_phantom_preview(cfg: SimulationConfig, *, rng: np.random.Generator | None = None) -> PhantomPreview:
+    """Build the exact tissue and vessel volumes without sampling Monte Carlo particles."""
+    if rng is None:
+        rng = np.random.default_rng(cfg.engine.seed)
     nz, ny, nx = cfg.tissue.grid_shape
     dz, dy, dx = cfg.tissue.voxel_size_um
     x_min_um = -0.5 * nx * dx
@@ -486,6 +490,26 @@ def build_phantom(cfg: SimulationConfig) -> Phantom3D:
     # Zero out refractive index fluctuation inside background air
     dn[labels == BG_LABEL] = 0.0
 
+    return PhantomPreview(
+        labels=labels,
+        velocity_um_s=velocity,
+        heterogeneity=het,
+        dn_field=dn,
+        voxel_size_um=cfg.tissue.voxel_size_um,
+        x_min_um=x_min_um,
+        y_min_um=y_min_um,
+        segments=segments,
+        materials=materials,
+    )
+
+
+def build_phantom(cfg: SimulationConfig) -> Phantom3D:
+    """Continue the same random stream from geometry through particle sampling."""
+    rng = np.random.default_rng(cfg.engine.seed)
+    preview = build_phantom_preview(cfg, rng=rng)
+    labels, het = preview.labels, preview.heterogeneity
+    segments, velocity = preview.segments, preview.velocity_um_s
+    x_min_um, y_min_um = preview.x_min_um, preview.y_min_um
     stat_pos, stat_amp = _sample_static_scatterers(
         labels, het, cfg, cfg.tissue.voxel_size_um, x_min_um, y_min_um, rng
     )
@@ -513,18 +537,7 @@ def build_phantom(cfg: SimulationConfig) -> Phantom3D:
         seg_hr_hz=seg_hr,
     )
 
-    return Phantom3D(
-        labels=labels,
-        velocity_um_s=velocity,
-        heterogeneity=het,
-        dn_field=dn,
-        voxel_size_um=cfg.tissue.voxel_size_um,
-        x_min_um=x_min_um,
-        y_min_um=y_min_um,
-        segments=segments,
-        materials=materials,
-        scatterers=cloud,
-    )
+    return Phantom3D(**vars(preview), scatterers=cloud)
 
 
 def extract_bscan_ground_truth(

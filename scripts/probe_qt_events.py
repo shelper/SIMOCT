@@ -9,7 +9,7 @@ import time
 os.environ.setdefault("QT_API", "pyside6")
 
 from PySide6 import QtWidgets as W  # noqa: E402
-from PySide6.QtCore import QEvent, QObject, QTimer  # noqa: E402
+from PySide6.QtCore import QEvent, QObject, Qt, QTimer  # noqa: E402
 
 from octsim.gui.app import configure_app  # noqa: E402
 from octsim.gui.main_window import MainWindow  # noqa: E402
@@ -59,16 +59,25 @@ def main() -> int:
     win.installEventFilter(spy_win)
     v3d = win.quad_view.vol3d_widget
     spy_canvas = Spy("VTK-canvas")
-    if v3d._canvas is not None:
-        v3d._canvas.installEventFilter(spy_canvas)
+
+    def watch_canvas(_index: int) -> None:
+        if v3d._canvas is not None:
+            print(f"t={time.perf_counter() - T0:6.3f} 3D canvas ready", flush=True)
+            v3d._canvas.installEventFilter(spy_canvas)
+            QTimer.singleShot(1500, app.quit)
+
+    v3d._canvas_stack.currentChanged.connect(watch_canvas)
     win.show()
     print(f"t={time.perf_counter() - T0:6.3f} show() returned", flush=True)
     wh = win.windowHandle()
     spy_wh = Spy("QWindow")
     wh.installEventFilter(spy_wh)
-    QTimer.singleShot(4000, app.quit)
+    QTimer.singleShot(15000, app.quit)
     app.exec()
-    print(f"canvas winId native={v3d._canvas.testAttribute(__import__('PySide6.QtCore', fromlist=['Qt']).Qt.WidgetAttribute.WA_NativeWindow)}")
+    if v3d._canvas is None:
+        print("No 3D canvas before exit", flush=True)
+        return 1
+    print(f"canvas winId native={v3d._canvas.testAttribute(Qt.WidgetAttribute.WA_NativeWindow)}")
     return 0
 
 

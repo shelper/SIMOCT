@@ -5,7 +5,6 @@ from __future__ import annotations
 import math
 
 import numpy as np
-from scipy.interpolate import CubicSpline
 
 from octsim.config.schema import ReconConfig, SourceConfig
 from octsim.optics.spectrum import build_spectrum_grid, dispersion_phase
@@ -61,6 +60,8 @@ def reconstruct_oct(
 
     # Resample lambda-linear spectrometer data onto uniform k-grid
     if not spec.is_k_linear:
+        from scipy.interpolate import CubicSpline
+
         order = np.argsort(spec.k_rad_um)
         k_src = spec.k_rad_um[order]
         ig_sorted = ig[:, order, :]
@@ -122,6 +123,8 @@ def reconstruct_complex_field(
     n_b, n_k, n_x = e.shape
     e = e * np.sqrt(spec.s_k)[None, :, None]
     if not spec.is_k_linear:
+        from scipy.interpolate import CubicSpline
+
         order = np.argsort(spec.k_rad_um)
         k_src = spec.k_rad_um[order]
         flat = e[:, order, :].transpose(1, 0, 2).reshape(n_k, -1)

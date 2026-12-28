@@ -14,10 +14,8 @@ from pathlib import Path
 
 os.environ.setdefault("MIEPYTHON_USE_JIT", "1")
 
-import miepython
 import numpy as np
 from numba import njit
-from scipy.optimize import least_squares
 
 CACHE_DIR = Path.home() / ".cache" / "octsim" / "mie"
 
@@ -179,6 +177,8 @@ def fit_tt_phase_function(
         pred = _tt_pdf_array(mu, p[0], p[1], p[2], p[3], p[4])
         return weights * (np.log10(pred) - y_target)
 
+    from scipy.optimize import least_squares
+
     res = least_squares(residuals, x0, bounds=(lb, ub), method="trf", max_nfev=250)
     p = res.x
     raw_err = np.log10(_tt_pdf_array(mu, p[0], p[1], p[2], p[3], p[4])) - y_target
@@ -258,6 +258,8 @@ def compute_mie_properties(
         tt = data["tt_params"]
         fit_rmse = data["fit_log_rmse"]
     else:
+        import miepython
+
         m = n_particle / n_medium
         angles = np.linspace(0.0, math.pi, n_angles)
         mu = np.cos(angles)
