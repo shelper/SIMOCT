@@ -19,7 +19,9 @@ The original MATLAB + ANSI C implementation is preserved intact under [`legacy/`
   - Motion artifacts: respiratory, cardiac, axial/lateral drift, vibration, Poisson microsaccades, and SS-OCT k-clock phase jitter.
 - **Standalone PySide6 + pyqtgraph + PyVista Desktop Workbench (`octsim-gui`)**:
   - **Phantom / Simulation tabs** with smart config-fingerprinted caching (re-uses simulation results when settings are unchanged; highlights `↻ Re-run (settings changed)` on edits).
-  - Resizable **2×2 Quad-View** with collapsible parameter sidebar (`☰ Params`), **per-quadrant Maximize / Restore (`⛶` / `❐`, header double-click, or `Esc`)**, **Signal Type Sync**, coupled 2D/3D zoom with **`Fit View`**, and interactive **3D ROI bounds** (`Set ROI` / `Reset ROI`, dragging Z in A-Scan, X in B-Scan, Y in C-Scan to drive MIP/AIP slabs and PyVista 3D cropping):
+  - **Phantom and Simulation share** `Sync Signal`, `Fit View`, zoom, 3D camera perspective, and the physical region of interest. Each tab retains its own signal choices.
+  - Click **`Set ROI`** and drag Z in A-Scan, X in B-Scan, and Y in C-Scan to preview the MIP/AIP slab and 3D crop. **`Confirm`** keeps the crop and hides the handles. **`Reset`** restores the full volume on both tabs. `Fit View` keeps the current crop.
+  - Resizable **2×2 Quad-View** with a collapsible parameter sidebar (`☰ Params`) and per-quadrant maximize and restore (`⛶` / `❐`, header double-click, or `Esc`).
     - **A-Scan**: dual-axis depth A-line (left/bottom) and spectral interferogram `I(k)` (right/top) with independent `Signal` and `I(k)` toggles and synced horizontal value lines.
     - **B-Scan (X–Z)**: cross-sectional view synced with A-Scan (`x`, `z`) and C-Scan (`y`).
     - **C-Scan (X–Y)**: en-face view with `Depth Section (z)`, `MIP (ROI z)`, and `AIP (ROI z)` modes.

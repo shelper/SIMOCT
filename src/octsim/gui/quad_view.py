@@ -40,7 +40,7 @@ from octsim.recon.provider import FlowReconstructionResult
 from octsim.recon.psm_fallback import compute_psm_fallback
 
 if TYPE_CHECKING:
-    from octsim.phantom.scene import Phantom3D
+    from octsim.phantom.scene import PhantomPreview
     from octsim.simulation import SimulationResult
 
 __all__ = [
@@ -119,7 +119,7 @@ class QuadViewWidget(W.QWidget):
 
     def __init__(self, parent: W.QWidget | None = None) -> None:
         super().__init__(parent)
-        self._phantom: Phantom3D | None = None
+        self._phantom: PhantomPreview | None = None
         self._result: SimulationResult | None = None
         self._source_cfg: SourceConfig = SourceConfig()
         self._preview_spec: SpectrumGrid | None = None
@@ -128,6 +128,7 @@ class QuadViewWidget(W.QWidget):
             "phantom": {k: PHANTOM_SIGNAL_OPTIONS[0] for k in QUAD_KEYS},
             "simulation": {k: SIM_SIGNAL_OPTIONS[0] for k in QUAD_KEYS},
         }
+        self._last_signal_view = {"phantom": "a", "simulation": "a"}
         self._fallback_psm_cache: tuple[int, FlowReconstructionResult] | None = None
 
         self._syncing = False
@@ -135,17 +136,17 @@ class QuadViewWidget(W.QWidget):
         self._rendering = False
         self._updating_lines = False
         self._updating_roi = False
-        self._last_axes_sig: tuple[tuple[int, float, float], ...] | None = None
+        self._view_fitted = True
 
         # Coupled zoom tracking
         self._full_spans: tuple[float, float, float] = (1.0, 1.0, 1.0)
         self._last_spans: tuple[float, float, float] = (1.0, 1.0, 1.0)
 
-        # ROI bounds in physical µm
+        # Shared physical bounds in µm. None means the full extent of either grid.
         self._roi_x: tuple[float, float] | None = None
         self._roi_y: tuple[float, float] | None = None
         self._roi_z: tuple[float, float] | None = None
-        self._roi_is_custom = False
+        self._roi_repeat: tuple[float, float] | None = None
         self._vol3d_crop_origin: tuple[int, int, int] = (0, 0, 0)
 
         # Current crosshair indices inside active 3D coordinate system + synced physical µm location
@@ -195,11 +196,24 @@ class QuadViewWidget(W.QWidget):
         }
         self._wire_maximize_controls(hdr_a, hdr_b, hdr_c, hdr_3d)
         root.addWidget(self._build_splitters(), 1)
+        # Keep layout geometry stable without flashing empty axes and zero crosshairs.
+        self._pending_plots = [self.p_ascan, self.p_bscan, self.p_cscan]
+        for plot in self._pending_plots:
+            policy = plot.sizePolicy()
+            policy.setRetainSizeWhenHidden(True)
+            plot.setSizePolicy(policy)
+            plot.hide()
 
     # --- UI Construction ---
     def _build_control_strip(self) -> W.QWidget:
         strip = W.QWidget()
-        strip.setStyleSheet("background:#15202d; border:1px solid #2b3d54; border-radius:4px;")
+        strip.setObjectName("viewControls")
+        strip.setStyleSheet(
+            "QWidget#viewControls { background:#15202d; border:1px solid #2b3d54; border-radius:4px; }"
+            "QPushButton, QPushButton:checked { background:#15202d; border:1px solid #374f67; "
+            "border-radius:4px; padding:4px 10px; }"
+            "QPushButton:hover { border-color:#7e95ad; }"
+        )
         sl = W.QHBoxLayout(strip)
         sl.setContentsMargins(8, 4, 8, 4)
         sl.setSpacing(8)
@@ -207,6 +221,7 @@ class QuadViewWidget(W.QWidget):
         self.sync_check = W.QCheckBox("Sync Signal")
         self.sync_check.setChecked(True)
         self.sync_check.setToolTip("Keep all four views displaying the same signal type when changed")
+        self.sync_check.toggled.connect(self._on_sync_toggled)
 
         self.fit_view_btn = W.QPushButton("Fit View")
         self.fit_view_btn.setToolTip("Scale A-Scan, B-Scan, C-Scan, and 3D views to fit their windows")
@@ -216,22 +231,28 @@ class QuadViewWidget(W.QWidget):
         self.roi_btn.setCheckable(True)
         self.roi_btn.setChecked(False)
         self.roi_btn.setToolTip("Toggle 3D ROI bounds: drag depth (Z) in A-Scan, X in B-Scan, and Y in C-Scan")
-        self.roi_btn.setStyleSheet(
-            "QPushButton:checked { background:#275d73; color:#ffffff; border:1px solid #56d9c3; font-weight:bold; }"
-        )
         self.roi_btn.toggled.connect(self._on_roi_mode_toggled)
 
-        self.roi_reset_btn = W.QPushButton("Reset ROI")
-        self.roi_reset_btn.setVisible(False)
-        self.roi_reset_btn.setToolTip("Reset ROI bounds to the full volume")
+        self.roi_confirm_btn = W.QPushButton("Confirm")
+        self.roi_confirm_btn.setToolTip("Keep this crop on both tabs and hide the handles")
+        self.roi_confirm_btn.clicked.connect(lambda: self.roi_btn.setChecked(False))
+        self.roi_reset_btn = W.QPushButton("Reset")
+        self.roi_reset_btn.setToolTip("Restore the full volume on both tabs")
         self.roi_reset_btn.clicked.connect(self.reset_roi)
+        for button in (self.roi_confirm_btn, self.roi_reset_btn):
+            button.setStyleSheet(
+                "QPushButton { background:#223448; color:#cee0ee; padding:3px 8px; }"
+                "QPushButton:hover { background:#2b435b; }"
+            )
+            button.hide()
 
-        self.coord_label = W.QLabel("x=0 µm  y=0 µm  z=0 µm")
+        self.coord_label = W.QLabel("Preparing preview…")
         self.coord_label.setStyleSheet("color:#9bd8ce; font-family:monospace;")
 
         sl.addWidget(self.sync_check)
         sl.addWidget(self.fit_view_btn)
         sl.addWidget(self.roi_btn)
+        sl.addWidget(self.roi_confirm_btn)
         sl.addWidget(self.roi_reset_btn)
         sl.addStretch(1)
         sl.addWidget(self.coord_label)
@@ -539,12 +560,18 @@ class QuadViewWidget(W.QWidget):
         finally:
             self._syncing = False
 
-        if self._has_active_data():
-            self._apply_cursor_xyz()
-            self._reset_roi_to_active_axes()
-            self._last_axes_sig = self._compute_axes_sig()
-            self._render_all(fit_ascan_y=True)
-            self.fit_all_views()
+        self._refresh_active_view()
+
+    def _refresh_active_view(self) -> None:
+        """Rebind shared controls to this grid without resetting the user's view."""
+        self._roi_3d_timer.stop()
+        if not self._has_active_data():
+            return
+        self._apply_cursor_xyz()
+        self._sync_roi_widgets()
+        self._render_all(fit_ascan_y=True)
+        if self._view_fitted:
+            self._fit_scan_ranges()
 
     def get_view_mode(self) -> str:
         return self._view_mode
@@ -554,10 +581,13 @@ class QuadViewWidget(W.QWidget):
         self._fallback_psm_cache = None
         if reset_cursor:
             self._cursor_xyz_um = None
+            self._clear_roi()
+            self._view_fitted = True
+            self.vol3d_widget.fit_view()
 
     def set_phantom(
         self,
-        phantom: Phantom3D,
+        phantom: PhantomPreview,
         source_cfg: SourceConfig | None = None,
         *,
         clear_result: bool = False,
@@ -568,28 +598,17 @@ class QuadViewWidget(W.QWidget):
             self._source_cfg = source_cfg
             self._preview_spec = None
         self._phantom = phantom
-        if not self._active_is_sim():
-            self._apply_cursor_xyz()
-            self._reset_roi_to_active_axes()
-            self._last_axes_sig = self._compute_axes_sig()
-            self._render_all(fit_ascan_y=True)
-            self.fit_all_views()
+        if self._view_mode == "phantom":
+            self._refresh_active_view()
 
-    def set_result(self, result: SimulationResult, phantom: Phantom3D | None = None) -> None:
+    def set_result(self, result: SimulationResult, phantom: PhantomPreview | None = None) -> None:
         if result is not self._result:
             self._fallback_psm_cache = None
         self._result = result
         if phantom is not None:
             self._phantom = phantom
-        if self._active_is_sim():
-            self._apply_cursor_xyz()
-            self._reset_roi_to_active_axes()
-            self._last_axes_sig = self._compute_axes_sig()
-            self._render_all(fit_ascan_y=True)
-            self.fit_all_views()
-        elif phantom is not None:
-            self._apply_cursor_xyz()
-            self._render_all(fit_ascan_y=True)
+        if self._active_is_sim() or phantom is not None:
+            self._refresh_active_view()
 
     def update_flow_result(self, flow_res: FlowReconstructionResult | None) -> None:
         if self._result is None:
@@ -614,8 +633,13 @@ class QuadViewWidget(W.QWidget):
             self._render_all(fit_ascan_y=True)
 
     def fit_all_views(self) -> None:
+        self._view_fitted = True
+        self.vol3d_widget.fit_view()
         if not self._has_active_data():
             return
+        self._fit_scan_ranges()
+
+    def _fit_scan_ranges(self) -> None:
         if self._active_is_sim():
             r = self._result
             assert r is not None
@@ -658,15 +682,16 @@ class QuadViewWidget(W.QWidget):
         finally:
             self._syncing_view_range = prev
 
-        self.vol3d_widget.fit_view()
         self._update_ascan_markers()
 
+    def _clear_roi(self) -> None:
+        self._roi_3d_timer.stop()
+        self._roi_x = self._roi_y = self._roi_z = self._roi_repeat = None
+        self.roi_btn.setChecked(False)
+
     def reset_roi(self) -> None:
-        if self._result is None and self._phantom is None:
-            return
-        self._reset_roi_to_active_axes()
-        self._roi_is_custom = False
-        self.roi_reset_btn.setVisible(self.roi_btn.isChecked())
+        self._clear_roi()
+        self._sync_roi_widgets()
         self._render_cscan()
         self._render_3d()
 
@@ -718,14 +743,6 @@ class QuadViewWidget(W.QWidget):
             return self._phantom_axes()
         assert self._result is not None
         return self._sim_z_axis(self._result), np.array([0.0]), self._result.x_um
-
-    def _compute_axes_sig(self) -> tuple[tuple[int, float, float], ...]:
-        z, y, x = self._active_3d_axes()
-        return (
-            (len(z), float(z[0]), float(z[-1])),
-            (len(y), float(y[0]), float(y[-1])),
-            (len(x), float(x[0]), float(x[-1])),
-        )
 
     def _sim_y_extent(self, r: SimulationResult) -> tuple[float, float]:
         _, y_ax, _ = self._active_3d_axes()
@@ -817,29 +834,29 @@ class QuadViewWidget(W.QWidget):
         self.ascan_ig_vb.setRange(xRange=(k0, k1), yRange=(y0, y1), padding=0.02)
 
     # --- ROI Handlers ---
-    def _reset_roi_to_active_axes(self) -> None:
-        if self._result is None and self._phantom is None:
-            return
-        z, y, x = self._active_3d_axes()
-        self._roi_x = axis_span(x)
-        self._roi_y = axis_span(y)
-        self._roi_z = axis_span(z)
-        self._roi_is_custom = False
-        self._sync_roi_widgets()
+    def _uses_repeat_axis(self) -> bool:
+        # BM frames at a single position have indices, not physical Y coordinates.
+        r = self._result
+        return self._active_is_sim() and r is not None and len(r.y_um) > 1 and np.ptp(r.y_um) <= 1e-6
 
     def _sync_roi_widgets(self) -> None:
-        if self._result is None and self._phantom is None:
+        if not self._has_active_data():
             return
         z, y, x = self._active_3d_axes()
-        xb, yb, zb = axis_span(x), axis_span(y), axis_span(z)
+        if len(y) == 1 and self._phantom is not None:
+            y = self._phantom_axes()[1]
+        y_roi = self._roi_repeat if self._uses_repeat_axis() else self._roi_y
         self._updating_roi = True
         try:
-            self.bscan_x_roi.setBounds(xb)
-            self.bscan_x_roi.setRegion(self._roi_x or xb)
-            self.cscan_y_roi.setBounds(yb)
-            self.cscan_y_roi.setRegion(self._roi_y or yb)
-            self.ascan_z_roi.setBounds(zb)
-            self.ascan_z_roi.setRegion(self._roi_z or zb)
+            for region, axis, selection in (
+                (self.bscan_x_roi, x, self._roi_x),
+                (self.cscan_y_roi, y, y_roi),
+                (self.ascan_z_roi, z, self._roi_z),
+            ):
+                # Only clip the displayed handles. The other tab may cover a wider range.
+                bounds = axis_span(axis)
+                region.setBounds(bounds)
+                region.setRegion(bounds if selection is None else np.clip(selection, *bounds))
         finally:
             self._updating_roi = False
 
@@ -847,29 +864,33 @@ class QuadViewWidget(W.QWidget):
         self.ascan_z_roi.setVisible(checked)
         self.bscan_x_roi.setVisible(checked)
         self.cscan_y_roi.setVisible(checked)
-        self.roi_reset_btn.setVisible(checked or self._roi_is_custom)
+        self.roi_confirm_btn.setVisible(checked)
+        self.roi_reset_btn.setVisible(checked)
         if checked:
             self._sync_roi_widgets()
+        elif self._roi_3d_timer.isActive():
+            self._roi_3d_timer.stop()
+            self._render_3d()
 
     def _on_roi_changed(self, axis_key: str) -> None:
-        if self._updating_roi or (self._result is None and self._phantom is None):
+        if self._updating_roi or not self._has_active_data():
             return
+        region = {"x": self.bscan_x_roi, "y": self.cscan_y_roi, "z": self.ascan_z_roi}[axis_key]
+        lo, hi = sorted(region.getRegion())
+        selection = None if (lo, hi) == tuple(region.lines[0].bounds()) else (float(lo), float(hi))
         if axis_key == "x":
-            lo, hi = self.bscan_x_roi.getRegion()
-            self._roi_x = (float(min(lo, hi)), float(max(lo, hi)))
+            self._roi_x = selection
+        elif axis_key == "y" and self._uses_repeat_axis():
+            self._roi_repeat = selection
         elif axis_key == "y":
-            lo, hi = self.cscan_y_roi.getRegion()
-            self._roi_y = (float(min(lo, hi)), float(max(lo, hi)))
+            self._roi_y = selection
         else:
-            lo, hi = self.ascan_z_roi.getRegion()
-            self._roi_z = (float(min(lo, hi)), float(max(lo, hi)))
+            self._roi_z = selection
             self._render_cscan()
-        self._roi_is_custom = True
-        self.roi_reset_btn.setVisible(True)
         self._roi_3d_timer.start()
 
     def _on_roi_finished(self, axis_key: str) -> None:
-        if self._updating_roi or (self._result is None and self._phantom is None):
+        if self._updating_roi or not self._has_active_data():
             return
         self._roi_3d_timer.stop()
         if axis_key == "z":
@@ -877,12 +898,22 @@ class QuadViewWidget(W.QWidget):
         self._render_3d()
 
     # --- Signal & Control Slots ---
+    def _on_sync_toggled(self, checked: bool) -> None:
+        if checked:
+            # Each tab has its own signal vocabulary but follows the same sync switch.
+            for mode, signals in self._saved_signals.items():
+                chosen = signals[self._last_signal_view[mode]]
+                self._saved_signals[mode] = dict.fromkeys(QUAD_KEYS, chosen)
+            key = self._last_signal_view[self._view_mode]
+            self._on_view_signal(key, self._combos[key].currentText())
+
     def _on_view_signal(self, which: str, sig: str) -> None:
         if self._syncing or not sig:
             return
         options = PHANTOM_SIGNAL_OPTIONS if self._view_mode == "phantom" else SIM_SIGNAL_OPTIONS
         if sig not in options:
             return
+        self._last_signal_view[self._view_mode] = which
         if self.sync_check.isChecked():
             self._syncing = True
             try:
@@ -916,8 +947,9 @@ class QuadViewWidget(W.QWidget):
         self._on_view_range_changed("a")
 
     def _on_view_range_changed(self, source: str) -> None:
-        if self._syncing_view_range or self._rendering or (self._result is None and self._phantom is None):
+        if self._syncing_view_range or self._rendering or not self._has_active_data():
             return
+        self._view_fitted = False
         vb_a = self.p_ascan.getViewBox()
         vb_b = self.p_bscan.getViewBox()
         vb_c = self.p_cscan.getViewBox()
@@ -1054,6 +1086,9 @@ class QuadViewWidget(W.QWidget):
             self._render_cscan()
             self._render_3d()
             self._update_crosshairs()
+            for plot in self._pending_plots:
+                plot.show()
+            self._pending_plots.clear()
         finally:
             self._rendering = False
 
@@ -1335,7 +1370,8 @@ class QuadViewWidget(W.QWidget):
         assert res is not None
         z, y, x = self._active_3d_axes()
         ix0, ix1 = roi_index_slice(x, self._roi_x, min_len=2)
-        iy0, iy1 = (0, len(y)) if len(y) <= 1 else roi_index_slice(y, self._roi_y, min_len=2)
+        y_roi = self._roi_repeat if self._uses_repeat_axis() else self._roi_y
+        iy0, iy1 = roi_index_slice(y, y_roi, min_len=2)
         iz0, iz1 = roi_index_slice(z, self._roi_z, min_len=2)
         self._vol3d_crop_origin = (ix0, iy0, iz0)
         xc, yc, zc = x[ix0:ix1], y[iy0:iy1], z[iz0:iz1]

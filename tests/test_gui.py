@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import os
+import time
+from concurrent.futures import Future
 
 os.environ.setdefault("QT_API", "pyside6")
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
@@ -19,6 +21,36 @@ from octsim.gui.quad_view import PHANTOM_SIGNAL_OPTIONS, SIM_SIGNAL_OPTIONS
 from octsim.io import run_simulation, save_dataset_h5
 
 
+def test_preview_ignores_superseded_and_closed_window_results(monkeypatch):
+    app = W.QApplication.instance() or W.QApplication([])
+    configure_app(app)
+    win = MainWindow()
+    jobs = []
+
+    def hold_job(fn):
+        future = Future()
+        jobs.append(future)
+        return future
+
+    monkeypatch.setattr(win._executor, "submit", hold_job)
+    win.rebuild_phantom_preview()
+    first = win._pending_phantom_fp
+    win.params.seed.setValue(win.params.seed.value() + 1)
+    win.rebuild_phantom_preview()
+    second = win._pending_phantom_fp
+    assert first != second
+    assert jobs[0].cancelled()
+    win.phantom_ready.emit(first, object(), "")
+    assert win._pending_phantom_fp == second
+    assert win.quad_view._phantom is None
+    win.close()
+    win.phantom_ready.emit(second, object(), "")
+    win.quad_view.vol3d_widget._imports_finished.emit("")
+    app.processEvents()
+    assert win.quad_view._phantom is None
+    assert win.quad_view.vol3d_widget._plotter is None
+
+
 def test_gui_pyvista_quad_view_tabs_roi_and_coupled_zoom(tmp_path):
     app = W.QApplication.instance() or W.QApplication([])
     configure_app(app)
@@ -26,9 +58,21 @@ def test_gui_pyvista_quad_view_tabs_roi_and_coupled_zoom(tmp_path):
     win = MainWindow()
     qv = win.quad_view
     v3d = qv.vol3d_widget
-    # Plotter and phantom must be ready BEFORE win.show() to prevent Wayland double-window recreation
-    assert v3d._plotter is not None
+    # Construction returns before the workers deliver the phantom and plotting imports.
+    assert v3d._plotter is None
+    assert qv._phantom is None
+    win.resize(1200, 800)
+    win.show()
+    original_window = win.windowHandle()
+    deadline = time.monotonic() + 30
+    while v3d._plotter is None and time.monotonic() < deadline:
+        app.processEvents()
+        time.sleep(0.01)  # Release the GIL for the import and preview workers.
+    assert win.windowHandle() is original_window
+    assert v3d._plotter is not None, (win.status_label.text(), v3d._placeholder.toolTip())
     assert qv._phantom is not None
+    assert v3d._canvas_stack.currentWidget() is v3d._canvas
+    assert all(plot.isVisible() for plot in (qv.p_ascan, qv.p_bscan, qv.p_cscan))
     # Default preset starts in true 3D C-scan mode (Y span derived from phantom)
     assert win.params.scan_mode.currentText() == "cscan_3d"
     assert win.params.n_y.value() == 16
@@ -102,8 +146,6 @@ def test_gui_pyvista_quad_view_tabs_roi_and_coupled_zoom(tmp_path):
     assert not np.array_equal(b_img_a, qv.img_bscan.image)
 
     # Real Qt click on C-scan viewport in Phantom mode moves BOTH X and Y lines and updates B-Scan
-    win.resize(1200, 800)
-    win.show()
     app.processEvents()
     c_vb = qv.p_cscan.getViewBox()
     c_rect_ph = c_vb.sceneBoundingRect()
@@ -397,6 +439,8 @@ def test_gui_pyvista_quad_view_tabs_roi_and_coupled_zoom(tmp_path):
     cfg3.engine.n_photons_per_aline = 32
     cfg3.engine.max_scattering_order = 1
     cfg3.recon.provider = "none"
+    win.params.load_config(cfg3)
+    cfg3 = win.params.build_config()
     res3, ph3 = run_simulation(cfg3)
     win._on_finished(res3, ph3)
     qv.update_flow_result(
@@ -457,8 +501,15 @@ def test_gui_pyvista_quad_view_tabs_roi_and_coupled_zoom(tmp_path):
 
     # 3D ROI setting state: toggles regions, updates C-Scan MIP, crops PyVista 3D bounds, resets cleanly
     full_bounds = v3d._vol_grid.bounds
-    qv.roi_btn.setChecked(True)
+    assert not qv.roi_confirm_btn.isVisible()
+    assert not qv.roi_reset_btn.isVisible()
+    button_background = qv.roi_btn.grab().toImage().pixelColor(5, 4)
+    qv.roi_btn.click()
     app.processEvents()
+    assert qv.roi_btn.grab().toImage().pixelColor(5, 4) == button_background
+    assert qv.roi_confirm_btn.grab().toImage().pixelColor(5, 4) != button_background
+    assert qv.roi_confirm_btn.isVisible() and qv.roi_confirm_btn.text() == "Confirm"
+    assert qv.roi_reset_btn.text() == "Reset"
     assert qv.ascan_z_roi.isVisible()
     assert qv.bscan_x_roi.isVisible()
     assert qv.cscan_y_roi.isVisible()
@@ -487,8 +538,50 @@ def test_gui_pyvista_quad_view_tabs_roi_and_coupled_zoom(tmp_path):
     assert (crop_bounds[3] - crop_bounds[2]) < (full_bounds[3] - full_bounds[2]) * 0.9
     assert (crop_bounds[5] - crop_bounds[4]) < (full_bounds[5] - full_bounds[4]) * 0.5
 
-    qv.roi_reset_btn.click()
+    # A cached tab round trip must preserve the physical crop and the camera,
+    # even though the phantom and simulated volumes use different sampling.
+    roi = (qv._roi_x, qv._roi_y, qv._roi_z)
+    qv.roi_confirm_btn.click()
+    assert not qv.roi_btn.isChecked()
+    assert not qv.roi_confirm_btn.isVisible() and not qv.roi_reset_btn.isVisible()
+    assert not any(item.isVisible() for item in (qv.ascan_z_roi, qv.bscan_x_roi, qv.cscan_y_roi))
+    qv.p_bscan.getViewBox().setRange(xRange=new_cx, yRange=new_az, padding=0)
+    v3d.rotate_camera(26, 14)
     app.processEvents()
+    pose = np.array(list(v3d._plotter.camera_position))
+    direction = np.array(v3d._plotter.camera.direction)
+    qv.sync_check.click()
+    qv.bscan_combo.setCurrentText("Doppler")
+    assert qv.cscan_combo.currentText() == "Intensity (dB)"
+    win.view_tabs.setCurrentIndex(0)
+    app.processEvents()
+    assert not qv.sync_check.isChecked()
+    assert (qv._roi_x, qv._roi_y, qv._roi_z) == roi
+    np.testing.assert_allclose(v3d._plotter.camera.direction, direction, atol=1e-6)
+    np.testing.assert_allclose(qv.p_bscan.getViewBox().viewRange(), [new_cx, new_az])
+    assert v3d._zoom_level > 1.5
+    qv.roi_btn.click()
+    for item, bounds in zip((qv.bscan_x_roi, qv.cscan_y_roi, qv.ascan_z_roi), roi, strict=True):
+        np.testing.assert_allclose(item.getRegion(), bounds)
+    win.view_tabs.setCurrentIndex(1)
+    app.processEvents()
+    assert not win._running and qv.roi_confirm_btn.isVisible()
+    np.testing.assert_allclose(v3d._vol_grid.bounds, crop_bounds)
+    np.testing.assert_allclose(list(v3d._plotter.camera_position), pose, atol=1e-6)
+    np.testing.assert_array_equal(qv.img_cscan.image, mip_crop)
+    qv.sync_check.click()
+    assert all(cb.currentText() == "Doppler" for cb in qv._combos.values())
+    qv.bscan_combo.setCurrentText("Intensity (dB)")
+    win.view_tabs.setCurrentIndex(0)
+    assert qv.sync_check.isChecked()
+    qv.fit_view_btn.click()
+    assert (qv._roi_x, qv._roi_y, qv._roi_z) == roi
+    qv.roi_reset_btn.click()
+    assert not qv.roi_btn.isChecked() and not qv.roi_reset_btn.isVisible()
+    win.view_tabs.setCurrentIndex(1)
+    app.processEvents()
+    np.testing.assert_allclose(qv.p_bscan.getViewBox().viewRange(), [full_bx, full_bz])
+    assert np.isclose(v3d._zoom_level, 1.0)
     reset_bounds = v3d._vol_grid.bounds
     np.testing.assert_allclose(reset_bounds, full_bounds, rtol=1e-4, atol=1e-3)
     qv.roi_btn.setChecked(False)
@@ -620,6 +713,10 @@ def test_gui_pyvista_quad_view_tabs_roi_and_coupled_zoom(tmp_path):
     qv.set_view_mode("phantom")
     app.processEvents()
     x_saved, y_saved, z_saved = qv.bscan_vline.value(), qv.cscan_hline.value(), qv.bscan_hline.value()
+    qv.roi_btn.click()
+    qv.cscan_y_roi.setRegion((-55.0, 35.0))
+    qv.ascan_z_roi.setRegion((60.0, 600.0))
+    qv.roi_confirm_btn.click()
     qv.set_result(res, ph)  # store N_y==1 without resetting cursor
     qv.set_view_mode("simulation")
     app.processEvents()
@@ -628,6 +725,9 @@ def test_gui_pyvista_quad_view_tabs_roi_and_coupled_zoom(tmp_path):
     qv.set_view_mode("phantom")
     app.processEvents()
     assert np.isclose(qv.cscan_hline.value(), y_saved)
+    qv.roi_btn.click()
+    np.testing.assert_allclose(qv.cscan_y_roi.getRegion(), [-55.0, 35.0])
+    np.testing.assert_allclose(qv.ascan_z_roi.getRegion(), [60.0, 600.0])
 
     # Export HDF5
     out_file = save_dataset_h5(res3, tmp_path / "pyvista_3d.h5")

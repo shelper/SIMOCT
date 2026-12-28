@@ -13,13 +13,14 @@ from __future__ import annotations
 
 import contextlib
 import os
+from concurrent.futures import Executor
 from typing import Any
 
 os.environ.setdefault("QT_API", "pyside6")
 
 import numpy as np
 from PySide6 import QtWidgets as W
-from PySide6.QtCore import Qt, QTimer
+from PySide6.QtCore import Qt, QTimer, Signal, Slot
 from PySide6.QtGui import QImage, QPixmap
 
 from octsim.gui.widgets import tissue_label_lut
@@ -170,6 +171,8 @@ def _build_opacity_ramp(kind: str, opacity_scale: float, n: int = 256) -> np.nda
 class PyVistaVolume3DWidget(W.QWidget):
     """Volumetric OCT 3D viewer using PyVista."""
 
+    _imports_finished = Signal(str)
+
     def __init__(self, parent: W.QWidget | None = None) -> None:
         super().__init__(parent)
         self._offscreen = (
@@ -177,11 +180,13 @@ class PyVistaVolume3DWidget(W.QWidget):
             or os.environ.get("QT_QPA_PLATFORM") == "offscreen"
         )
         self._closed = False
+        self._loading = False
+        self._imports_finished.connect(self._on_imports_finished)
         self._aspect_cube = True
         self._show_guides = True
         self._opacity = 0.85
         self._mode = 0  # 0=3D Composite, 1=3D MIP
-        self._camera_initialized = False
+        self._camera_frame: tuple[np.ndarray, float] | None = None
         self._zoom_level = 1.0
 
         # Current volume state
@@ -279,8 +284,39 @@ class PyVistaVolume3DWidget(W.QWidget):
         self._canvas_stack.addWidget(self._placeholder)
         root.addWidget(self._canvas_host, 1)
 
-        if self._offscreen:
-            self.ensure_plotter()
+        if not self._offscreen:
+            # The first QOpenGLWidget changes the top-level surface type. Reserve
+            # it before show() so adding the interactor cannot remap the window.
+            from PySide6.QtOpenGLWidgets import QOpenGLWidget
+
+            self._gl_reservation = QOpenGLWidget(self._canvas_host)
+            self._gl_reservation.hide()
+
+    def preload(self, executor: Executor) -> None:
+        """Import the plotting stack off-thread. Qt and GL objects stay on the GUI thread."""
+        self._loading = True
+
+        def _load() -> None:
+            try:
+                _import_pv()
+                import pyvista.plotting  # noqa: F401
+            except Exception as exc:
+                self._imports_finished.emit(str(exc))
+            else:
+                self._imports_finished.emit("")
+
+        executor.submit(_load)
+
+    @Slot(str)
+    def _on_imports_finished(self, error: str) -> None:
+        if self._closed:
+            return
+        if error:
+            self._placeholder.setText("3D view unavailable")
+            self._placeholder.setToolTip(error)
+            return
+        self._loading = False
+        self.render_scene()
 
     def ensure_plotter(self) -> None:
         """Lazily import PyVista/VTK/pyvistaqt and mount the 3D plotter widget."""
@@ -301,11 +337,8 @@ class PyVistaVolume3DWidget(W.QWidget):
             self._canvas = self._plotter.interactor
 
         self._canvas_stack.addWidget(self._canvas)
-        self._canvas_stack.setCurrentWidget(self._canvas)
-        if not self._offscreen and not self._canvas.isVisible():
-            self._plotter.suppress_rendering = True
+        self._plotter.suppress_rendering = not self._offscreen
         self._plotter.set_background(BG_HEX)
-        self._plotter.add_axes(color="#b6c6d9", xlabel="X", ylabel="Y", zlabel="Z")
 
     # --- Public API ---
     def set_volume(
@@ -345,12 +378,8 @@ class PyVistaVolume3DWidget(W.QWidget):
         if mode is not None:
             self._mode = mode
 
-        # Build cached PyVista ImageData grids (volume capped ~160/axis for smooth 30+ FPS)
-        self._vol_grid, _ = _to_image_data(self._vol_zyx, self._x_axis, self._y_axis, self._z_axis, max_dim=160)
-        if self._flow_vol_zyx is not None:
-            self._flow_grid, _ = _to_image_data(self._flow_vol_zyx, self._x_axis, self._y_axis, self._z_axis, max_dim=160)
-        else:
-            self._flow_grid = None
+        # While VTK loads, retain only the latest volume and slice selection.
+        self._vol_grid = self._flow_grid = None
 
         nz, ny, nx = self._vol_zyx.shape
         if slice_idx is not None:
@@ -387,19 +416,11 @@ class PyVistaVolume3DWidget(W.QWidget):
     def set_camera_preset(self, preset: str) -> None:
         if self._plotter is None or self._vol_grid is None or self._closed:
             return
-        bounds = self._vol_grid.bounds
-        cx = 0.5 * (bounds[0] + bounds[1])
-        cy = 0.5 * (bounds[2] + bounds[3])
-        cz = 0.5 * (bounds[4] + bounds[5])
-        center = (cx, cy, cz)
-        lx = max(bounds[1] - bounds[0], 1.0)
-        ly = max(bounds[3] - bounds[2], 1.0)
-        lz = max(bounds[5] - bounds[4], 1.0)
-        scale = self._plotter.scale
-        sx, sy, sz = scale[0], scale[1], scale[2]
-        cx_s, cy_s, cz_s = cx * sx, cy * sy, cz * sz
-        diag = float(np.sqrt((lx * sx) ** 2 + (ly * sy) ** 2 + (lz * sz) ** 2))
-        dist = 1.65 * diag
+        if self._camera_frame is None:
+            return
+        center, diagonal = self._camera_frame
+        cx_s, cy_s, cz_s = center
+        dist = 1.65 * diagonal
 
         if preset in ("iso", "reset"):
             self._plotter.camera_position = [
@@ -425,7 +446,6 @@ class PyVistaVolume3DWidget(W.QWidget):
                 (cx_s, cy_s, cz_s),
                 (0.0, 0.0, -1.0),
             ]
-        _ = center
         self._zoom_level = 1.0
         self._plotter.reset_camera_clipping_range()
         self._refresh_canvas()
@@ -517,6 +537,11 @@ class PyVistaVolume3DWidget(W.QWidget):
             self._plotter.set_scale(ref / lx, ref / ly, ref / lz)
         else:
             self._plotter.set_scale(1.0, 1.0, 1.0)
+        bounds = np.asarray(b).reshape(3, 2)
+        scale = np.asarray(self._plotter.scale)
+        center = bounds.mean(axis=1) * scale
+        diagonal = float(np.linalg.norm(np.ptp(bounds, axis=1) * scale))
+        self._camera_frame = center, max(diagonal, 1e-6)
 
     def _update_guide_actors(self) -> None:
         names = ("guide_a", "guide_b", "guide_c", "guide_beam", "guide_pt")
@@ -547,14 +572,25 @@ class PyVistaVolume3DWidget(W.QWidget):
         )
 
     def render_scene(self) -> None:
-        if self._closed or self._vol_grid is None or self._vol_zyx is None:
+        if self._closed or self._loading or self._vol_zyx is None:
             return
+        if self._vol_grid is None:
+            axes = self._x_axis, self._y_axis, self._z_axis
+            self._vol_grid, _ = _to_image_data(self._vol_zyx, *axes, max_dim=160)
+            if self._flow_vol_zyx is not None:
+                self._flow_grid, _ = _to_image_data(self._flow_vol_zyx, *axes, max_dim=160)
         self.ensure_plotter()
         if self._plotter is None:
             return
         pv = _import_pv()
         p = self._plotter
-        saved_cam = p.camera_position if self._camera_initialized else None
+        # Capture the live camera (including mouse rotation, pan and dolly) relative
+        # to the previous volume. Phantom and OCT grids have different extents.
+        previous_frame = self._camera_frame
+        if previous_frame is not None:
+            old_center, old_diagonal = previous_frame
+            position, focal, up = p.camera_position
+            relative = (np.asarray([position, focal]) - old_center) / old_diagonal
         prev_sup = p.suppress_rendering
         p.suppress_rendering = True
         try:
@@ -627,13 +663,19 @@ class PyVistaVolume3DWidget(W.QWidget):
         finally:
             p.suppress_rendering = prev_sup
 
-        if saved_cam is not None:
-            p.camera_position = saved_cam
+        if previous_frame is not None and self._camera_frame is not None:
+            center, diagonal = self._camera_frame
+            position, focal = center + relative * diagonal
+            p.camera_position = [tuple(position), tuple(focal), up]
             p.reset_camera_clipping_range()
             self._refresh_canvas()
         else:
-            self._camera_initialized = True
             self.set_camera_preset("iso")
+
+        # Expose a populated scene, never the empty VTK framebuffer.
+        if self._canvas_stack.currentWidget() is self._placeholder:
+            p.suppress_rendering = False
+            self._canvas_stack.setCurrentWidget(self._canvas)
 
     def _refresh_canvas(self) -> None:
         if self._closed or self._plotter is None or self._canvas is None:
