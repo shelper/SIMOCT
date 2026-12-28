@@ -789,3 +789,33 @@ def test_gui_pyvista_quad_view_tabs_roi_and_coupled_zoom(tmp_path):
 
     win.close()
     app.processEvents()
+
+
+def test_detector_mode_and_fine_grid_round_trip():
+    from octsim.gui.panels.params_panel import ParamsPanel
+
+    app = W.QApplication.instance() or W.QApplication([])
+    cfg = get_preset("bm_scan_octa")
+    cfg.source.detector.gain = 1.2345678901234
+    cfg.source.rolloff_db_per_mm = 4.123456789
+    cfg.tissue.voxel_size_um = (1.25, 1.25, 1.25)
+    panel = ParamsPanel(cfg)
+    try:
+        labels = [label.text() for label in panel.findChildren(W.QLabel)]
+        assert labels.count("MS field gain") == 1
+        assert panel.detector_box.isHidden()
+        panel.detector_mode.setCurrentText("physical")
+        assert not panel.snr_db.isEnabled()
+        assert not panel.detector_box.isHidden()
+        panel.detector_controls["reference_power"].setValue(2.5)
+        panel.field_gains["ms_field_gain"].setValue(0.5)
+        updated = panel.build_config()
+        assert updated.source.detector_mode == "physical"
+        assert updated.source.detector.gain == cfg.source.detector.gain
+        assert updated.source.rolloff_db_per_mm == cfg.source.rolloff_db_per_mm
+        assert updated.source.detector.reference_power == 2.5
+        assert updated.engine.ms_field_gain == 0.5
+        assert updated.tissue.voxel_size_um == cfg.tissue.voxel_size_um
+    finally:
+        panel.close()
+        app.processEvents()

@@ -64,3 +64,32 @@ def test_tt_fit_recovers_synthetic_curve():
     fitted, rmse = fit_tt_phase_function(mu, target, g_hint=0.7)
     assert rmse < 0.08
     assert 0.5 < fitted.gf < 0.95
+
+
+def test_efficiencies_use_absolute_particle_index_and_cache_grid(tmp_path, monkeypatch):
+    import miepython
+
+    import octsim.optics.mie as mie
+
+    monkeypatch.setattr(mie, "CACHE_DIR", tmp_path)
+    for mid in (1.29, 1.31):
+        wavelengths = np.array([1.25, mid, 1.35])
+        props = compute_mie_properties(0.8, 1.52, 1.38, 3e-3, wavelengths)
+        # Independent relative-index API. The surrounding medium enters exactly once.
+        expected = miepython.efficiencies_mx(1.52 / 1.38, math.pi * 0.8 * 1.38 / mid)
+        np.testing.assert_allclose([props.q_ext[1], props.q_sca[1], props.q_back[1], props.g[1]], expected)
+        assert math.isclose(props.mu_s_um_inv[1], expected[1] * math.pi * 0.4**2 * 3e-3)
+    assert len(list(tmp_path.glob("*.npz"))) == 2
+
+
+def test_negative_exponent_matches_analytic_density_and_samples():
+    # Fitting allows negative Gegenbauer exponents. Both normalization terms
+    # change sign together and the lobe must retain its anisotropy.
+    g, a = 0.83, -0.35
+    params = (g, 0., a, 0., 1.)
+    mu = np.linspace(-1., 1., 4097)
+    pdf = np.array([tt_pdf_sr(float(m), *params) for m in mu])
+    assert pdf[-1] > 10 * pdf[0]
+    np.testing.assert_allclose(np.trapezoid(pdf, mu) * 2 * math.pi, 1., atol=1e-5)
+    samples = [tt_sample_cos_theta(0.5, (i + 0.5)/4096, *params) for i in range(4096)]
+    np.testing.assert_allclose(np.mean(samples), np.trapezoid(mu * pdf, mu) * 2 * math.pi, atol=1e-5)

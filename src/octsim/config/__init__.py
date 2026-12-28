@@ -2,6 +2,7 @@
 
 from octsim.config.presets import PRESETS, get_preset, list_presets
 from octsim.config.schema import (
+    DetectorConfig,
     EngineConfig,
     ExplicitVesselConfig,
     ExternalModelConfig,
@@ -18,6 +19,7 @@ from octsim.config.schema import (
 )
 
 __all__ = [
+    "DetectorConfig",
     "EngineConfig",
     "ExplicitVesselConfig",
     "ExternalModelConfig",

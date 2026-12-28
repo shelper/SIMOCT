@@ -69,7 +69,7 @@ class ParamsPanel(W.QWidget):
         self.spec_shape = make_combo(["gaussian", "super_gaussian", "lorentzian"])
         self.n_k = make_int_spin(512, 64, 4096, 64)
         self.domain = make_combo(["k_linear", "lambda_linear"])
-        self.rolloff = make_double_spin(6.0, 0.0, 60.0, 1.0, 1, " dB/mm")
+        self.rolloff = make_double_spin(6.0, 0.0, 100.0, 0.1, 6, " dB/mm")
         self.beta2 = make_double_spin(0.0, -5000.0, 5000.0, 50.0, 0, " fs²")
         self.snr_db = make_double_spin(35.0, 0.0, 120.0, 1.0, 1, " dB")
         self.balanced = W.QCheckBox("Balanced detection")
@@ -81,9 +81,32 @@ class ParamsPanel(W.QWidget):
         s_form.addRow("Domain:", self.domain)
         s_form.addRow("Roll-off:", self.rolloff)
         s_form.addRow("Dispersion β₂:", self.beta2)
+        self.detector_mode = make_combo(["relative", "physical"])
+        self.detector_mode.setToolTip("Relative sets SNR per B-scan. Physical keeps arm powers and detector settings fixed.")
+        s_form.addRow("Detector mode", self.detector_mode)
         s_form.addRow("Target SNR:", self.snr_db)
         s_form.addRow(self.balanced)
         lay.addWidget(s_box)
+
+        self.detector_box, detector_form = make_section("Fixed detector settings")
+        self.detector_controls = {}
+        for key, label in (
+            ("sample_power", "Sample power"),
+            ("reference_power", "Reference power"),
+            ("gain", "Gain per power unit"),
+            ("offset", "Output offset"),
+            ("read_noise_std", "Read noise SD"),
+            ("shot_variance_per_power", "Shot variance per power unit"),
+            ("rin_level", "Residual RIN fraction"),
+        ):
+            spin = make_double_spin(0.0, -1e12 if key == "offset" else 0.0, 1e12, 0.01, 9)
+            if key == "gain":
+                spin.setMinimum(1e-9)
+            self.detector_controls[key] = spin
+            detector_form.addRow(label, spin)
+        self.detector_box.setToolTip("Use the same power units per spectral bin for both arms. Noise is in output units.")
+        lay.addWidget(self.detector_box)
+        self.detector_mode.currentTextChanged.connect(self._on_detector_mode_changed)
 
         o_box, o_form = make_section("Beam Optics & Scanning")
         self.waist = make_double_spin(10.0, 1.0, 100.0, 0.5, 1, " µm")
@@ -121,6 +144,10 @@ class ParamsPanel(W.QWidget):
 
         self.tabs.addTab(make_scrollable(w), "Source")
 
+    def _on_detector_mode_changed(self, mode: str) -> None:
+        self.snr_db.setEnabled(mode == "relative")
+        self.detector_box.setVisible(mode == "physical")
+
     # --- Tab 2: Tissue & Heterogeneity ---
     def _build_tissue_tab(self) -> None:
         w = W.QWidget()
@@ -129,9 +156,9 @@ class ParamsPanel(W.QWidget):
         self.nz = make_int_spin(140, 32, 512, 8)
         self.ny = make_int_spin(32, 4, 256, 4)
         self.nx = make_int_spin(200, 32, 512, 8)
-        self.dz = make_double_spin(5.0, 1.0, 50.0, 0.5, 1, " µm")
-        self.dy = make_double_spin(10.0, 1.0, 50.0, 0.5, 1, " µm")
-        self.dx = make_double_spin(5.0, 1.0, 50.0, 0.5, 1, " µm")
+        self.dz = make_double_spin(5.0, 1.0, 50.0, 0.25, 2, " µm")
+        self.dy = make_double_spin(10.0, 1.0, 50.0, 0.25, 2, " µm")
+        self.dx = make_double_spin(5.0, 1.0, 50.0, 0.25, 2, " µm")
         grid_tip = (
             "3D phantom tissue voxel grid (Nz, Ny, Nx) × (dz, dy, dx) in µm — "
             "defines the physical tissue volume & geometry resolution (independent of OCT A-line/B-scan count)."
@@ -294,6 +321,11 @@ class ParamsPanel(W.QWidget):
         e_form.addRow(self.fresnel)
         e_form.addRow(self.sep_ss_ms)
         e_form.addRow("Random seed:", self.seed)
+        self.field_gains = {}
+        for component, label in (("ss", "SS"), ("ms", "MS"), ("interface", "Interface")):
+            spin = make_double_spin(1.0, 0.0, 1e6, 0.05, 8)
+            self.field_gains[component + "_field_gain"] = spin
+            e_form.addRow(label + " field gain", spin)
         lay.addWidget(e_box)
 
         r_box, r_form = make_section("Reconstruction Service Provider")
@@ -500,6 +532,7 @@ class ParamsPanel(W.QWidget):
 
     def _wire_sim_dirty_signals(self) -> None:
         spin_widgets = (
+            *self.detector_controls.values(), *self.field_gains.values(),
             self.lam0, self.bw, self.n_k, self.rolloff, self.beta2, self.snr_db,
             self.waist, self.z_focus, self.scan_rate, self.oversampling, self.fov_x,
             self.n_alines, self.n_repeats, self.inter_dt, self.n_y,
@@ -516,7 +549,7 @@ class ParamsPanel(W.QWidget):
             sp.valueChanged.connect(self._emit_sim_params_changed)
 
         combo_widgets = (
-            self.spec_shape, self.domain, self.scan_mode,
+            self.spec_shape, self.domain, self.scan_mode, self.detector_mode,
             self.stoch_loc, self.stoch_rdist, self.stoch_odist, self.stoch_vdist,
             self.ext_kind,
         )
@@ -582,6 +615,16 @@ class ParamsPanel(W.QWidget):
             self.beta2.setValue(cfg.source.dispersion_beta2_fs2)
             self.snr_db.setValue(cfg.source.snr_db)
             self.balanced.setChecked(cfg.source.balanced_detection)
+            self.detector_mode.setCurrentText(cfg.source.detector_mode)
+            self._on_detector_mode_changed(cfg.source.detector_mode)
+            for key, spin in self.detector_controls.items():
+                owner = cfg.source if key == "rin_level" else cfg.source.detector
+                spin.setValue(getattr(owner, key))
+            for key, spin in self.field_gains.items():
+                spin.setValue(getattr(cfg.engine, key))
+            # Preserve fitted precision when a loaded value is only displayed.
+            for spin in (*self.detector_controls.values(), *self.field_gains.values(), self.rolloff):
+                spin.setProperty("loadedValue", spin.value())
 
             self.waist.setValue(cfg.optics.beam_waist_um)
             self.z_focus.setValue(cfg.optics.focal_depth_um)
@@ -692,7 +735,16 @@ class ParamsPanel(W.QWidget):
         cfg.source.spectral_shape = self.spec_shape.currentText()  # type: ignore[assignment]
         cfg.source.n_k = self.n_k.value()
         cfg.source.sampling_domain = self.domain.currentText()  # type: ignore[assignment]
-        cfg.source.rolloff_db_per_mm = self.rolloff.value()
+        if self.rolloff.value() != self.rolloff.property("loadedValue"):
+            cfg.source.rolloff_db_per_mm = self.rolloff.value()
+        cfg.source.detector_mode = self.detector_mode.currentText()
+        for key, spin in self.detector_controls.items():
+            if spin.value() != spin.property("loadedValue"):
+                owner = cfg.source if key == "rin_level" else cfg.source.detector
+                setattr(owner, key, spin.value())
+        for key, spin in self.field_gains.items():
+            if spin.value() != spin.property("loadedValue"):
+                setattr(cfg.engine, key, spin.value())
         cfg.source.dispersion_beta2_fs2 = self.beta2.value()
         cfg.source.snr_db = self.snr_db.value()
         cfg.source.balanced_detection = self.balanced.isChecked()

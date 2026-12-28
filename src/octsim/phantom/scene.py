@@ -233,13 +233,6 @@ def _sample_static_scatterers(
         counts = rng.poisson(lam)
         n_part = int(np.sum(counts))
         if n_part <= 0:
-            # Guarantee at least 1 scatterer if density > 0
-            idx_one = int(rng.integers(0, len(iz)))
-            px = x_min_um + (ix[idx_one : idx_one + 1] + rng.random(1)) * dx
-            py = y_min_um + (iy[idx_one : idx_one + 1] + rng.random(1)) * dy
-            pz = (iz[idx_one : idx_one + 1] + rng.random(1)) * dz
-            pos_chunks.append(np.column_stack([px, py, pz]))
-            amp_chunks.append(np.ones(1, dtype=np.float64))
             continue
         rep_ix = np.repeat(ix, counts)
         rep_iy = np.repeat(iy, counts)
@@ -251,14 +244,21 @@ def _sample_static_scatterers(
         pos_chunks.append(np.column_stack([px, py, pz]))
         # Subtle log-normal scatterer size/reflectivity variance + heterogeneity modulation
         amp = np.clip(1.0 + 0.5 * eta * rep_h, 0.2, 2.5) * rng.lognormal(0.0, 0.25, size=n_part)
-        amp_chunks.append(amp)
+        # Correct the second moment of the log-normal size fluctuations.
+        # Thinning by f needs 1/sqrt(f) field weight for diffuse power.
+        amp_chunks.append(amp * (math.exp(-0.25**2) / math.sqrt(density_scale)))
 
     if not pos_chunks:
         return np.zeros((0, 3), dtype=np.float64), np.zeros(0, dtype=np.float64)
-    return (
-        np.ascontiguousarray(np.vstack(pos_chunks), dtype=np.float64),
-        np.ascontiguousarray(np.concatenate(amp_chunks), dtype=np.float64),
-    )
+    positions = np.vstack(pos_chunks)
+    amplitudes = np.concatenate(amp_chunks)
+    cap = cfg.engine.max_static_particles
+    # The Poisson draw can overshoot the cap even with density_scale.
+    if len(positions) > cap:
+        keep = rng.choice(len(positions), size=cap, replace=False)
+        amplitudes = amplitudes[keep] * math.sqrt(len(positions) / cap)
+        positions = positions[keep]
+    return positions, amplitudes
 
 
 def _sample_dynamic_scatterers(
@@ -284,11 +284,11 @@ def _sample_dynamic_scatterers(
         vols = np.array([math.pi * s.radius_um**2 * max(s.length_um, 1e-6) for s in segments], dtype=np.float64)
         counts = np.round(vols * rho).astype(np.int64)
         total = int(np.sum(counts))
-        if total > cfg.engine.max_dynamic_particles and total > 0:
-            scale = cfg.engine.max_dynamic_particles / float(total)
-            counts = np.maximum(1, np.round(counts * scale).astype(np.int64))
-        elif total == 0:
-            counts = np.full(n_seg, 50, dtype=np.int64)
+        cap = cfg.engine.max_dynamic_particles
+        weight = math.exp(-0.2**2)
+        if total > cap:
+            counts = rng.multinomial(cap, counts / total)
+            weight *= math.sqrt(total / cap)
 
         pos_list, vel_list, sidx_list, s0_list, rperp_list, spd_list, amp_list = [], [], [], [], [], [], []
         for idx, s in enumerate(segments):
@@ -317,7 +317,7 @@ def _sample_dynamic_scatterers(
             s0_list.append(s0)
             rperp_list.append(r_perp)
             spd_list.append(spd)
-            amp_list.append(rng.lognormal(0.0, 0.2, size=cnt))
+            amp_list.append(weight * rng.lognormal(0.0, 0.2, size=cnt))
 
         if pos_list:
             return (
@@ -338,15 +338,15 @@ def _sample_dynamic_scatterers(
     # Fallback: voxel-based imported blood volume (no parametric segments)
     iz, iy, ix = np.nonzero(labels == BLOOD_LABEL)
     dz, dy, dx = voxel_size_um
-    if len(iz) == 0:
+    total = int(round(len(iz) * dz * dy * dx * rho))
+    if total == 0 or n_seg:
         empty3 = np.zeros((0, 3), dtype=np.float64)
         empty1 = np.zeros(0, dtype=np.float64)
         return (
             empty3, empty3, np.zeros(0, dtype=np.int32), empty1, empty3, empty1, empty1,
             empty3, empty3, empty1, empty1, empty1,
         )
-    vox_vol = dz * dy * dx
-    n_part = min(cfg.engine.max_dynamic_particles, max(100, int(round(len(iz) * vox_vol * rho))))
+    n_part = min(cfg.engine.max_dynamic_particles, total)
     chosen = rng.choice(len(iz), size=n_part, replace=True)
     cz, cy, cx = iz[chosen], iy[chosen], ix[chosen]
     px = x_min_um + (cx + rng.random(n_part)) * dx
@@ -362,7 +362,7 @@ def _sample_dynamic_scatterers(
         np.zeros(n_part, dtype=np.float64),
         np.zeros((n_part, 3), dtype=np.float64),
         spd,
-        rng.lognormal(0.0, 0.2, size=n_part),
+        math.exp(-0.2**2) * math.sqrt(total / n_part) * rng.lognormal(0.0, 0.2, size=n_part),
         np.zeros((0, 3), dtype=np.float64),
         np.zeros((0, 3), dtype=np.float64),
         np.zeros(0, dtype=np.float64),

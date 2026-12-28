@@ -4,6 +4,8 @@
 
 The original MATLAB + ANSI C implementation is preserved intact under [`legacy/`](legacy/).
 
+See [forward calibration and numerical verification](FORWARD_CALIBRATION.md) for detector modes, measured-standard fitting, field gains and the 64-seed grid study.
+
 ## Key Features
 
 - **Unified Particle-Fixed Full-Wave Monte Carlo Engine (`Numba` parallel)**:

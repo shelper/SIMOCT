@@ -56,14 +56,15 @@ def _gegenbauer_pdf_sr(mu: float, g: float, alpha: float) -> float:
     if abs(g) < 1e-6:
         return 1.0 / (4.0 * math.pi)
     if abs(alpha) < 1e-5:
-        # Henyey-Greenstein limit (alpha -> 0)
+        # Zero is the HG override sentinel
         denom = 1.0 + g * g - 2.0 * g * mu
         return (1.0 - g * g) / (4.0 * math.pi * denom * math.sqrt(denom))
     # Numerically stable normalization: 1/K = (pi/(alpha*g)) * ((1-g)^(-2a) - (1+g)^(-2a))
     one_m = max(1.0 - g, 1e-7)
     one_p = 1.0 + g
     inv_term = one_m ** (-2.0 * alpha) - one_p ** (-2.0 * alpha)
-    if inv_term <= 0.0:
+    # Negative alpha gives a negative numerator and denominator.
+    if inv_term == 0.0:
         return 1.0 / (4.0 * math.pi)
     k = (alpha * g) / (math.pi * inv_term)
     base = max(1.0 + g * g - 2.0 * g * mu, 1e-12)
@@ -187,7 +188,7 @@ def fit_tt_phase_function(
 
 
 def hg_tt_params(g: float) -> np.ndarray:
-    """Exact Henyey-Greenstein representation using TTParams (alpha -> 0)."""
+    """Exact Henyey-Greenstein representation using the zero-alpha sentinel."""
     g = float(np.clip(g, -0.99, 0.99))
     if g >= 0.0:
         return np.array([g, 0.0, 0.0, 0.0, 1.0], dtype=np.float64)
@@ -201,11 +202,11 @@ def _cache_key(
     wavelengths_um: np.ndarray,
     n_angles: int,
 ) -> str:
-    payload = (
-        f"v1|{diameter_um:.6f}|{n_particle:.6f}|{n_medium:.6f}|"
-        f"{n_angles}|{wavelengths_um[0]:.6f}|{wavelengths_um[-1]:.6f}|{len(wavelengths_um)}"
-    )
-    return hashlib.sha256(payload.encode("ascii")).hexdigest()[:20]
+    # Version 2 uses absolute particle index in efficiencies(). Include
+    # the interior samples too, so nonuniform wavelength grids cannot alias.
+    key = hashlib.sha256(f"v2|{diameter_um}|{n_particle}|{n_medium}|{n_angles}|".encode())
+    key.update(np.asarray(wavelengths_um, dtype="<f8").tobytes())
+    return key.hexdigest()[:20]
 
 
 def compute_mie_properties(
@@ -230,7 +231,7 @@ def compute_mie_properties(
     # Pure HG override skips expensive Mie angular fitting when user requests fixed mu_s & g
     if mu_s_override_um_inv is not None and g_override is not None:
         mu_s = np.full(n_wl, mu_s_override_um_inv, dtype=np.float64)
-        c_sca = mu_s / max(number_density_um3, 1e-12)
+        c_sca = mu_s / number_density_um3 if number_density_um3 > 0.0 else np.zeros_like(mu_s)
         geom_area = math.pi * (0.5 * diameter_um) ** 2
         q_sca = c_sca / geom_area
         r_eff = np.sqrt(np.maximum(q_sca, 0.0)) * (0.5 * diameter_um)
@@ -272,7 +273,8 @@ def compute_mie_properties(
 
         x_prev = None
         for i, lam_um in enumerate(wl):
-            qe, qs, qb, gi = miepython.efficiencies(m, diameter_um, lam_um, n_env=n_medium)
+            # efficiencies divides by n_env internally. The angular API below expects a relative index.
+            qe, qs, qb, gi = miepython.efficiencies(n_particle, diameter_um, lam_um, n_env=n_medium)
             q_ext[i] = float(qe)
             q_sca[i] = float(qs)
             q_back[i] = float(qb)
@@ -301,7 +303,7 @@ def compute_mie_properties(
     c_sca = q_sca * geom_area
     if mu_s_override_um_inv is not None:
         mu_s = np.full(n_wl, mu_s_override_um_inv, dtype=np.float64)
-        c_sca_eff = mu_s / max(number_density_um3, 1e-12)
+        c_sca_eff = mu_s / number_density_um3 if number_density_um3 > 0.0 else np.zeros_like(mu_s)
         r_eff = np.sqrt(np.maximum(c_sca_eff / math.pi, 0.0))
     else:
         mu_s = c_sca * number_density_um3

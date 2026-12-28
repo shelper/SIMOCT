@@ -177,3 +177,43 @@ def test_stochastic_and_tree_vessels_never_overlap():
             d = segment_distance_3d(segs_t[i].p0_um, segs_t[i].p1_um, segs_t[j].p0_um, segs_t[j].p1_um)
             min_ok = segs_t[i].radius_um + segs_t[i].wall_um + segs_t[j].radius_um + segs_t[j].wall_um
             assert d >= min_ok - 1e-6, f"Tree segments {i} and {j} overlap: d={d:.2f} < {min_ok:.2f}"
+
+
+def test_particle_limits_preserve_expected_diffuse_power(tmp_path):
+    from octsim.config import ExplicitVesselConfig, SimulationConfig, TissueLayerConfig
+
+    cfg = SimulationConfig()
+    cfg.engine.max_static_particles = cfg.engine.max_dynamic_particles = 1000
+    cfg.tissue.layers = [
+        TissueLayerConfig(number_density_um3=0.01, mu_s_override_mm_inv=4, g_override=0.7)
+    ]
+    cfg.tissue.grid_shape = (40, 24, 28)
+    cfg.tissue.voxel_size_um = (5., 5., 5.)
+    cfg.tissue.surface_roughness_um = cfg.tissue.heterogeneity_level = cfg.tissue.ri_fluctuation_std = 0
+    cfg.flow.blood_density_um3 = 0.02
+    cfg.flow.blood_mu_s_override_mm_inv = 6.
+    cfg.flow.blood_g_override = 0.8
+    cfg.flow.explicit_vessels = [
+        ExplicitVesselConfig(center_um=(0, 0, 120), length_um=80, radius_um=22, wall_thickness_um=0)
+    ]
+    scene = build_phantom(cfg)
+    cloud = scene.scatterers
+    assert len(cloud.static_amp) <= 1000
+    assert len(cloud.dyn_amp) == 1000
+    static_mass = np.count_nonzero(scene.labels == 1) * 125 * 0.01
+    dynamic_mass = math.pi * 22**2 * 80 * 0.02
+    assert abs(np.sum(cloud.static_amp**2) / static_mass - 1) < 0.10
+    assert abs(np.sum(cloud.dyn_amp**2) / dynamic_mass - 1) < 0.06
+    cfg.flow.blood_density_um3 = 0.
+    assert build_phantom(cfg).scatterers.dyn_amp.size == 0
+
+    labels = np.full((12, 12, 12), cfg.flow.external.blood_label, dtype=np.uint8)
+    np.save(tmp_path / "labels.npy", labels)
+    cfg.flow.external.enabled = True
+    cfg.flow.external.kind = "labeled_volume"
+    cfg.flow.external.path = str(tmp_path / "labels.npy")
+    assert build_phantom(cfg).scatterers.dyn_amp.size == 0
+    cfg.flow.blood_density_um3 = 0.02
+    vox = build_phantom(cfg).scatterers
+    assert len(vox.dyn_amp) == 1000
+    assert abs(np.sum(vox.dyn_amp**2) / (labels.size * 125 * 0.02) - 1) < 0.06

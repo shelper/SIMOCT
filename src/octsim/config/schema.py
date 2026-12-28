@@ -36,6 +36,19 @@ FlowMethod = str
 MotionCorrMode = Literal["raw", "off", "common", "guard"]
 
 
+class DetectorConfig(BaseModel):
+    """Physical mode. Powers are mean per spectral bin before an ideal 50:50 splitter."""
+
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False, validate_assignment=True)
+
+    sample_power: float = Field(1.0, ge=0.0)
+    reference_power: float = Field(1.0, ge=0.0)
+    gain: float = Field(1.0, gt=0.0)  # output units / power
+    offset: float = 0.0
+    read_noise_std: float = Field(0.0, ge=0.0)  # output units after subtraction
+    shot_variance_per_power: float = Field(0.0, ge=0.0)  # output units squared / power
+
+
 class SourceConfig(BaseModel):
     """Broadband OCT light source and interferometer configuration."""
 
@@ -48,6 +61,8 @@ class SourceConfig(BaseModel):
     rolloff_db_per_mm: float = Field(6.0, ge=0.0, le=100.0)
     dispersion_beta2_fs2: float = 0.0
     dispersion_beta3_fs3: float = 0.0
+    detector_mode: Literal["relative", "physical"] = "relative"
+    detector: DetectorConfig = Field(default_factory=DetectorConfig)
     ref_power_ratio: float = Field(10.0, gt=0.0)
     balanced_detection: bool = True
     snr_db: float = Field(35.0, ge=0.0, le=120.0)
@@ -347,6 +362,10 @@ class EngineConfig(BaseModel):
     max_scattering_order: int = Field(8, ge=1, le=32)
     n_anchor_wavelengths: int = Field(1, ge=1, le=64)
     include_fresnel_interfaces: bool = True
+    # Residual field gains after beam and collection efficiency, unity until fitted.
+    interface_field_gain: float = Field(1.0, ge=0.0, allow_inf_nan=False)
+    ss_field_gain: float = Field(1.0, ge=0.0, allow_inf_nan=False)
+    ms_field_gain: float = Field(1.0, ge=0.0, allow_inf_nan=False)
     separate_ss_ms: bool = False
     seed: int = 42
     n_threads: int = Field(0, ge=0, le=256)
