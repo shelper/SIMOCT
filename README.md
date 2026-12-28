@@ -30,15 +30,15 @@ The original MATLAB + ANSI C implementation is preserved intact under [`legacy/`
   - Phantom signal list: `Tissue Labels`, `Axial Velocity (vz)`, `Flow Speed (|v|)`, and `Heterogeneity`, with physical `(x, y, z)` crosshair sync between Phantom and Simulation tabs.
 - **Pluggable Flow Reconstruction Service Provider (`octsim.recon.provider`)**:
   - `octsim` focuses on physics-based OCT/Doppler/OCTA simulation, basic FFT (`interferogram → complex OCT`), ground-truth extraction, and visualization.
-  - Flow reconstruction is delegated to registered `ReconstructionProvider` backends (`pimlab_grpc` for PIMLab-2.0's gRPC service, or `none` for pure simulation mode). The Engine tab dynamically populates available algorithms solely from the connected server.
+  - Flow reconstruction is delegated to registered `ReconstructionProvider` backends (`pimlab_grpc` for OCTLAB's gRPC service, or `none` for pure simulation mode). The Engine tab dynamically populates available algorithms solely from the connected server.
 - **Self-Describing Standard Outputs**: Exports standard HDF5 (`.h5`) and `.npz` datasets with raw interferograms, reconstructed complex OCT, structure (dB), optional SS/MS components and flow volumes, pixel-aligned ground truth, motion trajectories, and full JSON config provenance.
 
-### Connecting to PIMLab-2.0 Reconstruction Service
+### Connecting to OCTLAB Reconstruction Service
 
 Start PIMLab's gRPC server in another terminal:
 
 ```bash
-cd /home/zyuan/Downloads/PIMLab-2.0
+cd /home/zyuan/Downloads/OCTLAB
 uv run octlab serve --host 127.0.0.1 --port 50051
 ```
 

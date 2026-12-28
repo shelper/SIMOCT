@@ -461,8 +461,8 @@ def test_pimlab_grpc_mock_padding_session_stream_and_cancel():
         server.stop(grace=0)
 
 
-PIMLAB_PY = Path("/home/zyuan/Downloads/PIMLab-2.0/.venv/bin/python")
-PIMLAB_CLI = Path("/home/zyuan/Downloads/PIMLab-2.0/octlab.py")
+PIMLAB_PY = Path(__file__).resolve().parents[2] / "OCTLAB/.venv/bin/python"
+PIMLAB_CLI = Path(__file__).resolve().parents[2] / "OCTLAB/octlab.py"
 
 
 @pytest.mark.skipif(not (PIMLAB_PY.exists() and PIMLAB_CLI.exists()), reason="Local PIMLab-2.0 venv not installed")
