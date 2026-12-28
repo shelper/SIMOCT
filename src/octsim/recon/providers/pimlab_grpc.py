@@ -20,7 +20,6 @@ from typing import Any
 
 import grpc
 import numpy as np
-from scipy.ndimage import zoom
 
 from octsim.recon.provider import (
     AlgorithmDescriptor,
@@ -143,29 +142,33 @@ def _catalog_json_to_descriptors(catalog: dict[str, Any]) -> list[AlgorithmDescr
     return out
 
 
-def _align_output_shape(values: np.ndarray, n_z: int, n_x: int, step: int) -> np.ndarray:
-    arr = np.asarray(values, dtype=np.float32)
-    if arr.shape == (n_z, n_x):
-        return arr
-    if arr.size == 0:
-        return np.zeros((n_z, n_x), dtype=np.float32)
-    if step == 1 and arr.shape[0] >= n_z and arr.shape[1] >= n_x:
-        return np.ascontiguousarray(arr[:n_z, :n_x], dtype=np.float32)
-    sz = n_z / max(arr.shape[0], 1)
-    sx = n_x / max(arr.shape[1], 1)
-    resized = zoom(arr, (sz, sx), order=1)
-    out = np.zeros((n_z, n_x), dtype=np.float32)
-    cz = min(n_z, resized.shape[0])
-    cx = min(n_x, resized.shape[1])
-    out[:cz, :cx] = resized[:cz, :cx]
+def _input_shape(n_z, n_x, step):
+    # OCTLAB reserves seven trailing samples internally. Never append
+    # synthetic endpoints to an already admissible acquisition.
+    width = max(128, n_x)
+    return max(16, n_z), ((width + step - 1) // step) * step
+
+
+def _align_output_shape(values, n_z, n_x, step, algorithm, params):
+    """Scatter native samples onto acquisition indices. NaN denotes no observation."""
+    height, width = _input_shape(n_z, n_x, step)
+    anchors = np.arange(0, width - 7, step)
+    if values.shape != (height, len(anchors)):
+        raise ValueError(f"Unexpected OCTLAB grid {values.shape}, expected {(height, len(anchors))}")
+    support = 0
+    if algorithm in {"psm", "pim", "adaptive", "decorrelation", "state", "gate", "head"}:
+        support = int(params.get("lag", 1))
+        if algorithm == "pim":
+            support *= int(params.get("order", 1))
+    valid = anchors + support < n_x
+    out = np.full((n_z, n_x), np.nan, dtype=np.float32)
+    out[:, anchors[valid]] = values[:n_z, valid]
     return out
 
 
-def _pad_bscan(arr: np.ndarray) -> tuple[np.ndarray, int, int]:
-    """Pad a 2D B-scan to satisfy OCTLAB's minimum dimensions (>=16 rows, >=128 & +7 cols)."""
+def _pad_bscan(arr, step=1):
     n_z, n_x = arr.shape
-    target_nz = max(16, n_z)
-    target_nx = max(128, n_x + 7)
+    target_nz, target_nx = _input_shape(n_z, n_x, step)
     if target_nz != n_z or target_nx != n_x:
         padded = np.pad(arr, ((0, target_nz - n_z), (0, target_nx - n_x)), mode="edge")
     else:
@@ -314,7 +317,8 @@ class PimlabGrpcProvider(ReconstructionProvider):
         desc = self._find_descriptor(algorithm)
         if desc is not None:
             allowed = {p.key for p in desc.parameters}
-            raw = {k: v for k, v in raw.items() if k in allowed}
+            if unknown := raw.keys() - allowed:
+                raise ValueError(f"Unsupported {algorithm} parameters: {sorted(unknown)}")
         return raw
 
     def _get_or_create_session(
@@ -408,7 +412,7 @@ class PimlabGrpcProvider(ReconstructionProvider):
     def _lookup(self, revision, data_id, request, shape, progress_cb, cancel_event):
         if revision is None:
             return None, None
-        key = result_key(data_id, self.endpoint, revision, request)
+        key = result_key(data_id, self.endpoint, revision, ["native-grid-v2", request])
         hit = self._results.get(key, shape)
         if cancel_event is not None and cancel_event.is_set():
             raise ReconstructionCancelled("Reconstruction cancelled by user.")
@@ -434,7 +438,7 @@ class PimlabGrpcProvider(ReconstructionProvider):
         n_z, n_x = arr.shape
         step = 8 if algorithm in _STEP_8_ALGORITHMS else 1
         revision = self._result_revision(self._published_algorithm(algorithm, cancel_event))
-        target_nz, target_nx = max(16, n_z), max(128, n_x + 7)
+        target_nz, target_nx = _input_shape(n_z, n_x, step)
 
         spec = {
             "name": "octsim_bscan",
@@ -459,7 +463,7 @@ class PimlabGrpcProvider(ReconstructionProvider):
         if hit is not None:
             return hit
         cache_key = (data_id, target_nz, target_nx, step)
-        padded, _, _ = _pad_bscan(arr)
+        padded, _, _ = _pad_bscan(arr, step)
 
         for attempt in range(2):
             try:
@@ -492,7 +496,7 @@ class PimlabGrpcProvider(ReconstructionProvider):
                 if res_pair is None:
                     raise RuntimeError(f"OCTLAB stream ended without returning a result for '{algorithm}'.")
                 meta, raw_vals = res_pair
-                aligned = _align_output_shape(raw_vals, n_z, n_x, step)
+                aligned = _align_output_shape(raw_vals, n_z, n_x, step, algorithm, clean_params)
                 result = self._build_flow_result(
                     meta,
                     aligned,
@@ -552,6 +556,12 @@ class PimlabGrpcProvider(ReconstructionProvider):
                 use_session=True,
             )
             res.values = res.values[None, :, :]
+            descriptor = self._find_descriptor(algorithm)
+            res.config = {
+                "slices": [res.config], "repeat_b": 1,
+                "step": 8 if algorithm in _STEP_8_ALGORITHMS else 1,
+                "revision": descriptor.revision if descriptor else "",
+            }
             return res
 
         desc = self._published_algorithm(algorithm, cancel_event)
@@ -559,24 +569,16 @@ class PimlabGrpcProvider(ReconstructionProvider):
         revision = self._result_revision(desc)
         # Determine (n_y, repeat_b) grouping
         if is_bm_alg:
-            if scan_mode == "bm_scan_octa":
-                repeat_b = max(2, int(n_bscan_repeats))
-            else:
-                repeat_b = int(n_bscan_repeats) if int(n_bscan_repeats) >= 2 else n_b
-            if repeat_b < 2 or n_b < 2:
-                raise ValueError(
-                    f"Algorithm '{algorithm}' is a multi-B-scan BM-OCTA method and requires at least 2 repeated B-scans."
-                )
-            if n_b % repeat_b != 0:
-                repeat_b = n_b
+            repeat_b = int(n_bscan_repeats)
+            if scan_mode not in {"bm_scan_octa", "cscan_3d"} or repeat_b < 2 or n_b % repeat_b:
+                raise ValueError(f"{algorithm} requires complete groups of repeated B-scans at each position")
             n_y = n_b // repeat_b
         else:
             repeat_b = 1
             n_y = n_b
 
         step = 8 if algorithm in _STEP_8_ALGORITHMS else 1
-        target_nz = max(16, n_z)
-        target_nx = max(128, n_x + 7)
+        target_nz, target_nx = _input_shape(n_z, n_x, step)
         clean_params = self._normalize_params(algorithm, params)
         bm_octa_opts = {k: v for k, v in clean_params.items() if k in _BM_OCTA_PARAM_KEYS} if is_bm_alg else {}
         alg_params = {k: v for k, v in clean_params.items() if k not in bm_octa_opts}
@@ -606,7 +608,7 @@ class PimlabGrpcProvider(ReconstructionProvider):
 
         disk_key, hit = self._lookup(
             revision, fingerprint(arr) if revision is not None else None,
-            [header, scan_mode], arr.shape, progress_cb, cancel_event,
+            [header, scan_mode], (n_y, n_z, n_x), progress_cb, cancel_event,
         )
         if hit is not None:
             return hit
@@ -617,7 +619,7 @@ class PimlabGrpcProvider(ReconstructionProvider):
                 for r_i in range(repeat_b):
                     if cancel_event is not None and cancel_event.is_set():
                         return
-                    padded, _, _ = _pad_bscan(arr[y_i * repeat_b + r_i])
+                    padded, _, _ = _pad_bscan(arr[y_i * repeat_b + r_i], step)
                     yield pb.VolumeChunk(
                         frame=pb.VolumeFrame(
                             y_index=y_i,
@@ -626,7 +628,8 @@ class PimlabGrpcProvider(ReconstructionProvider):
                         )
                     )
 
-        out = np.empty((n_b, n_z, n_x), dtype=np.float32)
+        configs = [None] * n_y
+        out = np.empty((n_y, n_z, n_x), dtype=np.float32)
         last_meta: dict[str, Any] | None = None
         total_ms = 0
         received_slices = set()
@@ -654,9 +657,9 @@ class PimlabGrpcProvider(ReconstructionProvider):
                     err = str(meta.get("error") or "")
                     if err:
                         raise RuntimeError(f"OCTLAB error in '{algorithm}' at slice y={y_idx}: {err}")
-                    aligned = _align_output_shape(raw_vals, n_z, n_x, step)
-                    start_b = y_idx * repeat_b
-                    out[start_b : start_b + repeat_b] = aligned[None, :, :]
+                    aligned = _align_output_shape(raw_vals, n_z, n_x, step, algorithm, clean_params)
+                    out[y_idx] = aligned
+                    configs[y_idx] = meta.get("config") or clean_params
                     last_meta = meta
                     received_slices.add(y_idx)
                 elif which == "total_elapsed_ms":
@@ -686,6 +689,7 @@ class PimlabGrpcProvider(ReconstructionProvider):
             total_ms=total_ms,
         )
 
+        result.config = {"slices": configs, "repeat_b": repeat_b, "step": step, "revision": desc.revision}
         if disk_key is not None:
             self._results.put(disk_key, result)
         return result

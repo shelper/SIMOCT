@@ -547,7 +547,11 @@ def extract_bscan_ground_truth(
     z_opl_um: np.ndarray,
     dt_aline_s: float,
     lambda0_um: float,
-    n_ref: float = 1.38,
+    n_ref: float | None = None,
+    *,
+    motion_dx_um=0.0,
+    motion_dy_um=0.0,
+    motion_dz_um=0.0,
 ) -> dict[str, np.ndarray]:
     """Resample pixel-aligned 3D ground truth onto an OCT B-scan grid (Nz_oct, Nx).
 
@@ -556,26 +560,28 @@ def extract_bscan_ground_truth(
     """
     nz_v, ny_v, nx_v = phantom.labels.shape
     dz, dy, dx = phantom.voxel_size_um
-    iy = int(np.clip(np.floor((y_um - phantom.y_min_um) / dy), 0, ny_v - 1))
-    ix = np.clip(np.floor((x_coords_um - phantom.x_min_um) / dx).astype(np.intp), 0, nx_v - 1)
-
-    # Compute exact cumulative optical path depth along z for each sampled column
-    slice_lbl = phantom.labels[:, iy, :][:, ix]          # (nz_v, Nx)
-    n_slice = phantom.materials.n_medium[slice_lbl]      # (nz_v, Nx)
-    opl_edges = np.cumsum(n_slice * dz, axis=0) - 0.5 * n_slice * dz  # center OPL of each voxel
-
-    nz_oct = len(z_opl_um)
-    nx_oct = len(x_coords_um)
-    gt_lbl = np.zeros((nz_oct, nx_oct), dtype=np.uint8)
-    gt_vel = np.zeros((3, nz_oct, nx_oct), dtype=np.float32)
-
-    vel_slice = phantom.velocity_um_s[:, :, iy, :][:, :, ix]  # (3, nz_v, Nx)
-    for col in range(nx_oct):
-        # Nearest voxel whose OPL center matches z_opl_um
-        idx = np.searchsorted(opl_edges[:, col], z_opl_um, side="left")
-        idx = np.clip(idx, 0, nz_v - 1)
-        gt_lbl[:, col] = slice_lbl[idx, col]
-        gt_vel[:, :, col] = vel_slice[:, idx, col] * 1e-3  # mm/s
+    # Use the same beam coordinates and one-way motion offset as transport.
+    x = np.asarray(x_coords_um) - motion_dx_um
+    y = np.broadcast_to(y_um - np.asarray(motion_dy_um), x.shape)
+    offset = np.broadcast_to(phantom.materials.n_medium[0] * np.asarray(motion_dz_um), x.shape)
+    ix = np.floor((x - phantom.x_min_um) / dx).astype(int)
+    iy = np.floor((y - phantom.y_min_um) / dy).astype(int)
+    gt_lbl = np.zeros((len(z_opl_um), len(x)), dtype=np.uint8)
+    gt_vel = np.zeros((3, *gt_lbl.shape), dtype=np.float32)
+    index = np.zeros(gt_lbl.shape, dtype=np.float64)
+    for col, (i, j) in enumerate(zip(ix, iy, strict=True)):
+        if not (0 <= i < nx_v and 0 <= j < ny_v):
+            continue
+        labels = phantom.labels[:, j, i]
+        ri = phantom.materials.n_medium[labels] + phantom.dn_field[:, j, i]
+        depth = z_opl_um - offset[col]
+        # Voxel k occupies [top[k], bottom[k]). Outside the volume is background.
+        k = np.searchsorted(np.cumsum(ri * dz), depth, side="right")
+        valid = (depth >= 0) & (k < nz_v)
+        rows = k[valid]
+        gt_lbl[valid, col] = labels[rows]
+        gt_vel[:, valid, col] = phantom.velocity_um_s[:, rows, j, i] * 1e-3
+        index[valid, col] = ri[rows]
 
     vessel_mask = gt_lbl == BLOOD_LABEL
     speed = np.linalg.norm(gt_vel, axis=0)
@@ -589,7 +595,7 @@ def extract_bscan_ground_truth(
     # Expected Doppler phase shift per adjacent A-line matching E_s = exp(-1j * k * OPL):
     # Downward flow (+vz) increases OPL by 2*n*vz*dt -> dphi = -4*pi*n*vz*dt/lambda0
     # Note: gt_vel[2] is in mm/s -> multiply by 1e3 to get um/s
-    expected_dphi = (-4.0 * math.pi * n_ref * (gt_vel[2] * 1e3) * dt_aline_s / lambda0_um).astype(np.float32)
+    expected_dphi = (-4.0 * math.pi * (index if n_ref is None else n_ref) * (gt_vel[2] * 1e3) * dt_aline_s / lambda0_um).astype(np.float32)
 
     return {
         "tissue_labels": gt_lbl,

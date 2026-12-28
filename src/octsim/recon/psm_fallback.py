@@ -58,11 +58,9 @@ def compute_psm_fallback(
         raise ValueError(f"Expected 2D or 3D complex OCT array, got shape {raw.shape}.")
 
     n_b, n_z, n_x = arr.shape
-    out = np.zeros((n_b, n_z, n_x), dtype=np.float32)
+    out = np.full((n_b, n_z, n_x), np.nan, dtype=np.float32)
     if n_x >= 2 and n_z >= 1 and n_b >= 1:
-        corr = np.empty_like(arr, dtype=np.complex64)
-        corr[:, :, :-1] = np.conj(arr[:, :, :-1]) * arr[:, :, 1:]
-        corr[:, :, -1] = corr[:, :, -2]
+        corr = np.conj(arr[:, :, :-1]) * arr[:, :, 1:]
 
         # Common-mode bulk axial motion removal per A-line pair
         bulk = np.angle(np.sum(corr, axis=1, keepdims=True))
@@ -71,7 +69,7 @@ def compute_psm_fallback(
         for b in range(n_b):
             re = _box_filter_2d(corr[b].real, win_z, win_x)
             im = _box_filter_2d(corr[b].imag, win_z, win_x)
-            out[b] = np.angle(re + 1j * im).astype(np.float32)
+            out[b, :, :-1] = np.angle(re + 1j * im).astype(np.float32)
 
     elapsed_ms = int(round((time.perf_counter() - t0) * 1000.0))
     values = out[0] if was_2d else out
@@ -79,7 +77,7 @@ def compute_psm_fallback(
         values=values,
         algorithm="psm",
         label="PSM (offline fallback)",
-        unit="rad",
+        unit="rad / lag",
         signed=True,
         suggested_vmin=-float(np.pi),
         suggested_vmax=float(np.pi),

@@ -262,7 +262,7 @@ def test_cscan_3d_varies_across_y_for_all_modes():
 
         res, ph = run_simulation(cfg)
         assert res.complex_oct.shape == (4, 513, 48)
-        half_y = 0.5 * ph.shape[1] * ph.voxel_size_um[1]
+        half_y = 0.5 * (ph.shape[1] - 1) * ph.voxel_size_um[1]
         np.testing.assert_allclose(res.y_um, np.linspace(-half_y, half_y, 4))
         for b in range(1, 4):
             diff_db = float(np.mean(np.abs(res.structure_db[b] - res.structure_db[0])))

@@ -27,6 +27,10 @@ def evaluate_flow_metrics(
     estimated_flow: np.ndarray,
     gt: dict[str, np.ndarray],
     signed: bool = True,
+    *,
+    unit: str = "",
+    lag: int = 1,
+    repeat_interval_lines: float | None = None,
 ) -> dict[str, float]:
     """Evaluate flow estimator against pixel-aligned ground truth."""
     est = np.asarray(estimated_flow, dtype=np.float64)
@@ -36,6 +40,11 @@ def evaluate_flow_metrics(
     speed = np.asarray(gt["speed_mm_s"], dtype=np.float64)
     exp_dphi = np.asarray(gt["expected_phase_shift_rad"], dtype=np.float64)
 
+    if est.shape != vessel.shape or lag < 1:
+        raise ValueError("Require a matching reference grid and positive lag")
+    valid = np.isfinite(est)
+    vessel = vessel & valid
+    static_tissue &= valid
     mag_score = np.abs(est) if signed else est
     eval_mask = vessel | static_tissue
     auc = roc_auc_binary(mag_score[eval_mask], vessel[eval_mask])
@@ -50,7 +59,7 @@ def evaluate_flow_metrics(
     else:
         cnr = float("nan")
 
-    if v_vals.size >= 5:
+    if v_vals.size >= 5 and np.ptp(speed[vessel]) and np.ptp(v_vals):
         from scipy.stats import spearmanr
 
         rho_speed = float(spearmanr(mag_score[vessel], speed[vessel]).statistic)
@@ -60,12 +69,24 @@ def evaluate_flow_metrics(
     sign_acc = float("nan")
     phase_mae = float("nan")
     if signed and np.any(vessel):
+        # Ground truth is per adjacent A-line. Wrapped phase divided by
+        # lag has a smaller period, so restore the full phase before wrapping.
+        phase = unit in {"rad / lag", "rad / step", "rad / line", "rad / B-scan"}
+        divisor = lag if unit == "rad / step" else 1
+        if unit == "rad / B-scan":
+            if repeat_interval_lines is None or repeat_interval_lines <= 0:
+                raise ValueError("BM Doppler requires the measured repeat interval in A-line periods")
+            exp_dphi = exp_dphi * repeat_interval_lines
+        elif unit in {"rad / lag", "rad / step"}:
+            exp_dphi = exp_dphi * lag
         strong = vessel & (np.abs(exp_dphi) > 0.05) & (np.abs(exp_dphi) < 2.8)
         if np.sum(strong) >= 5:
             sign_acc = float(np.mean(np.sign(est[strong]) == np.sign(exp_dphi[strong])))
-            # Circular phase difference MAE
-            diff = np.angle(np.exp(1j * (est[strong] - exp_dphi[strong])))
-            phase_mae = float(np.mean(np.abs(diff)))
+        if phase:
+            known = vessel & np.isfinite(exp_dphi)
+            if known.any():
+                diff = np.angle(np.exp(1j * (est[known] * divisor - exp_dphi[known])))
+                phase_mae = float(np.mean(np.abs(diff))) / divisor
 
     return {
         "roc_auc": auc,

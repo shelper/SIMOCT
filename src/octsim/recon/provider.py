@@ -133,6 +133,7 @@ class ReconstructionProvider(ABC):
         n_b, n_z, n_x = arr.shape
         out = np.empty((n_b, n_z, n_x), dtype=np.float32)
         total_ms = 0
+        configs = []
         last_res: FlowReconstructionResult | None = None
         use_session = n_b <= 4
         for b in range(n_b):
@@ -158,6 +159,7 @@ class ReconstructionProvider(ABC):
             res = self.reconstruct_bscan(arr[b], **kwargs)
             out[b] = res.values
             total_ms += int(res.elapsed_ms)
+            configs.append(dict(res.config))
             last_res = res
             if progress_cb is not None and n_b > 1:
                 progress_cb(
@@ -177,7 +179,7 @@ class ReconstructionProvider(ABC):
             suggested_vmax=float(last_res.suggested_vmax),
             elapsed_ms=total_ms,
             provider_id=last_res.provider_id or self.provider_id,
-            config=dict(last_res.config),
+            config={"slices": configs, "repeat_b": 1},
             metrics=last_res.metrics,
         )
 

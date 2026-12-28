@@ -620,6 +620,7 @@ class QuadViewWidget(W.QWidget):
         if self._result is None:
             return
         if flow_res is None:
+            self._result.flow_config = None
             self._result.flow_volume = None
             self._result.flow_method = ""
             self._result.flow_unit = ""
@@ -628,6 +629,7 @@ class QuadViewWidget(W.QWidget):
             self._result.flow_provider = ""
             self._fallback_psm_cache = None
         else:
+            self._result.flow_config = flow_res.config
             self._result.flow_volume = flow_res.values
             self._result.flow_method = flow_res.algorithm
             self._result.flow_signed = flow_res.signed
@@ -800,7 +802,13 @@ class QuadViewWidget(W.QWidget):
         res = self._result
         assert res is not None
         if res.flow_volume is not None:
-            return res.flow_volume, res.flow_signed, res.flow_vmin, res.flow_vmax
+            # Expand repeats only for display alongside the raw B-scan stack.
+            fv = res.flow_volume
+            if len(fv) != len(res.complex_oct):
+                fv = np.repeat(fv, len(res.complex_oct) // len(fv), axis=0)
+            if res.flow_method in {"state", "gate", "head"}:
+                fv = np.repeat(fv[:, :, ::8], 8, axis=2)[:, :, :fv.shape[2]]
+            return fv, res.flow_signed, res.flow_vmin, res.flow_vmax
         rid = id(res)
         if self._fallback_psm_cache is None or self._fallback_psm_cache[0] != rid:
             self._fallback_psm_cache = (rid, compute_psm_fallback(res.complex_oct))
@@ -813,12 +821,14 @@ class QuadViewWidget(W.QWidget):
         fv, signed, vmin, vmax = self._effective_flow()
         if vmax is not None and vmax > 1e-6:
             return float(max(abs(vmax), abs(vmin or 0.0)))
+        if not np.isfinite(fv).any():
+            return 1.0
         if not signed:
-            return max(float(np.percentile(fv, 99.5)) if fv.size else 1.0, 0.1)
-        return max(float(np.percentile(np.abs(fv), 99.5)) if fv.size else 1.0, 0.25)
+            return max(float(np.nanpercentile(fv, 99.5)) if fv.size else 1.0, 0.1)
+        return max(float(np.nanpercentile(np.abs(fv), 99.5)) if fv.size else 1.0, 0.25)
 
     def _fit_ascan_sig_y(self) -> None:
-        if self._ascan_sig_arr is None or len(self._ascan_sig_arr) == 0:
+        if self._ascan_sig_arr is None or not np.isfinite(self._ascan_sig_arr).any():
             return
         y_lo = float(np.nanmin(self._ascan_sig_arr))
         y_hi = float(np.nanmax(self._ascan_sig_arr))

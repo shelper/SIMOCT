@@ -153,6 +153,9 @@ def test_custom_registered_provider_and_h5_metadata_roundtrip(tmp_path):
     assert loaded.flow_signed is False
     assert loaded.flow_unit == "0–1"
     assert loaded.flow_vmax == 2.0
+    assert loaded.flow_config == res.flow_config == {"slices": [{"gain": 2.0}], "repeat_b": 1}
+    with np.load(save_dataset_npz(res, tmp_path / "dummy.npz")) as data:
+        assert json.loads(str(data["flow_config_json"])) == res.flow_config
 
 
 def test_unreachable_pimlab_graceful_degradation():
@@ -425,10 +428,12 @@ def test_pimlab_grpc_mock_padding_session_stream_and_cancel(tmp_path, monkeypatc
             rng = np.random.default_rng(7)
             bscan = (rng.standard_normal((64, 32)) + 1j * rng.standard_normal((64, 32))).astype(np.complex64)
             events: list[float] = []
+            with pytest.raises(ValueError, match="unknown_extra_key"):
+                prov.reconstruct_bscan(bscan, algorithm="mock_pim", params={"unknown_extra_key": 123})
             r1 = prov.reconstruct_bscan(
                 bscan,
                 algorithm="mock_pim",
-                params={"scale": 2.0, "motion": "off", "unknown_extra_key": 123},
+                params={"scale": 2.0, "motion": "off"},
                 progress_cb=lambda f, m: events.append(f),
             )
             assert servicer.last_padded_shape == (64, 128)
@@ -461,14 +466,18 @@ def test_pimlab_grpc_mock_padding_session_stream_and_cancel(tmp_path, monkeypatc
             assert servicer.last_volume_header is not None and servicer.last_volume_header["repeat_b"] == 1
 
             # BM-scan OCTA volume streaming via ReconstructVolume (repeat_b=3, multi_bscan=True)
+            assert len(vol_res.config["slices"]) == 3
+            for mode, repeats in [("cscan_3d", 1), ("bm_scan_octa", 2), ("bscan_doppler", 3)]:
+                with pytest.raises(ValueError, match="complete groups"):
+                    prov.reconstruct_volume(vol, algorithm="bm_mock", scan_mode=mode, n_bscan_repeats=repeats)
             bm_res = prov.reconstruct_volume(
                 vol, algorithm="bm_mock", params={"sz": 1.5}, scan_mode="bm_scan_octa", n_bscan_repeats=3
             )
-            assert bm_res is not None and bm_res.values.shape == (3, 64, 32)
+            assert bm_res is not None and bm_res.values.shape == (1, 64, 32)
             assert bm_res.signed is False
             assert servicer.last_volume_header["repeat_b"] == 3
             assert servicer.last_volume_header["bm_octa"] == {"sz": 1.5}
-            np.testing.assert_allclose(bm_res.values[0], bm_res.values[1])
+            np.testing.assert_allclose(bm_res.values[0], np.std(np.abs(vol), axis=0))
             hit = prov.reconstruct_volume(vol, algorithm="bm_mock", params={"sz": 1.5},
                                           scan_mode="bm_scan_octa", n_bscan_repeats=3)
             assert hit.cached and servicer.volume_calls == 2
@@ -498,7 +507,7 @@ def test_live_pimlab_grpc_end_to_end_reconstruction(tmp_path, monkeypatch):
     monkeypatch.setattr("octsim.recon.result_cache.cache_directory", lambda: tmp_path / "cache")
     flags = tmp_path / "octlab" / "algorithms.json"
     flags.parent.mkdir()
-    published = ("psm", "pim", "dls_pim", "pim_cnn", "uni_pim_cnn", "decorrelation", "bm_complex_decorr")
+    published = ("psm", "pim", "dls_pim", "pim_cnn", "uni_pim_cnn", "decorrelation", "bm_complex_decorr", "head")
     flags.write_text(json.dumps(dict.fromkeys(published, "stable")))
     port = _find_free_port()
     proc = subprocess.Popen(
@@ -555,22 +564,31 @@ def test_live_pimlab_grpc_end_to_end_reconstruction(tmp_path, monkeypatch):
                 fres = prov.reconstruct_bscan(c2d, algorithm=alg, params={"motion": "common"})
                 assert fres.values.shape == c2d.shape
                 assert fres.provider_id == "pimlab_grpc"
-                assert np.all(np.isfinite(fres.values))
+                assert np.isfinite(fres.values[:, :-7]).all() and np.isnan(fres.values[:, -7:]).all()
                 metrics = evaluate_flow_metrics(fres.values, gt, signed=fres.signed)
                 assert metrics["roc_auc"] > min_auc, f"{alg} AUC too low: {metrics}"
                 assert metrics["sign_accuracy"] > min_sign, f"{alg} sign acc too low: {metrics}"
 
+            ramp = np.tile(np.exp(0.2j * np.arange(160)), (32, 1))
+            guarded = prov.reconstruct_bscan(ramp, algorithm="psm", params=dict(motion="guard", gap=5, radius=20, pull=3))
+            assert [guarded.config[k] for k in ("gap", "radius", "pull")] == [5, 20, 3]
+            raw = prov.reconstruct_bscan(ramp, algorithm="psm", params=dict(motion="raw", lag=4, sx=0, sz=0))
+            np.testing.assert_allclose(raw.values[:, :-7], .8, atol=1e-6)
+            assert np.isnan(raw.values[:, -7:]).all()
             # Also verify live bidirectional ReconstructVolume (3D C-scan, 2 slices)
             vol2 = np.stack([c2d, c2d], axis=0)
             vres = prov.reconstruct_volume(vol2, algorithm="pim", params={"motion": "common"}, scan_mode="cscan_3d")
             assert vres is not None and vres.values.shape == vol2.shape
-            assert np.all(np.isfinite(vres.values))
+            assert np.isfinite(vres.values[..., :-7]).all() and np.isnan(vres.values[..., -7:]).all()
 
             bm = prov.reconstruct_volume(vol2, algorithm="bm_complex_decorr",
                                          scan_mode="bm_scan_octa", n_bscan_repeats=2)
-            assert bm is not None and bm.values.shape == vol2.shape
-            assert np.all(np.isfinite(bm.values))
+            assert bm is not None and bm.values.shape == vol2[:1].shape
+            assert np.all(bm.values[..., :-7] == 0) and np.isnan(bm.values[..., -7:]).all()
             assert prov.reconstruct_bscan(c2d, algorithm="pim", params={"motion": "common"}).cached
+            head = prov.reconstruct_bscan(c2d[:, :160], algorithm="head")
+            assert np.isfinite(head.values).sum() == 20 * len(c2d)
+            assert np.isfinite(head.values[:, ::8]).all()
             flags.write_text("{}")
             with pytest.raises(ProviderUnavailableError, match="not published"):
                 prov.reconstruct_bscan(c2d, algorithm="pim", params={"motion": "common"})
@@ -602,12 +620,12 @@ def test_offline_psm_fallback_and_endpoint_normalization():
     assert _normalize_endpoint("unix:///tmp/pimlab.sock") == "unix:///tmp/pimlab.sock"
     assert _normalize_endpoint("  ") == "127.0.0.1:50051"
 
-    # Single A-line edge case returns zeros without error
+    # A single line has no valid phase pair
     tiny = np.ones((1, 16, 1), dtype=np.complex64)
     r_tiny = compute_psm_fallback(tiny)
     assert r_tiny.values.shape == (1, 16, 1)
     assert r_tiny.values.dtype == np.float32
-    assert np.all(r_tiny.values == 0.0)
+    assert np.isnan(r_tiny.values).all()
 
     # 2D & 3D synthetic complex fields with progressive phase ramp produce expected sign
     cfg = get_preset("doppler_tilted_vessels")
@@ -626,8 +644,8 @@ def test_offline_psm_fallback_and_endpoint_normalization():
     assert r3.provider_id == "local_psm"
     assert r3.algorithm == "psm"
     assert r3.signed is True
-    assert np.all(np.isfinite(r3.values))
-    assert float(np.max(np.abs(r3.values))) > 0.05
+    assert np.isfinite(r3.values[..., :-1]).all() and np.isnan(r3.values[..., -1]).all()
+    assert float(np.nanmax(np.abs(r3.values))) > 0.05
 
     r2 = compute_psm_fallback(res.complex_oct[0])
     assert r2.values.shape == res.complex_oct[0].shape

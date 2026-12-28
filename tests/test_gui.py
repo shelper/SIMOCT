@@ -288,7 +288,10 @@ def test_gui_pyvista_quad_view_tabs_roi_and_coupled_zoom(tmp_path):
     app.processEvents()
     for cb in (qv.ascan_combo, qv.bscan_combo, qv.cscan_combo, qv.vol3d_combo):
         assert cb.currentText() == "Doppler"
-    assert qv.img_bscan.image is not None and float(np.max(np.abs(qv.img_bscan.image))) > 0.05
+    assert qv.img_bscan.image is not None
+    assert np.isnan(qv.img_bscan.image[:, -1]).all()
+    assert np.isfinite(qv.img_bscan.image[:, :-1]).all()
+    assert float(np.nanmax(np.abs(qv.img_bscan.image))) > 0.05
 
     qv.bscan_combo.setCurrentText("Intensity / Doppler Overlay")
     app.processEvents()
@@ -379,8 +382,9 @@ def test_gui_pyvista_quad_view_tabs_roi_and_coupled_zoom(tmp_path):
         assert qv.ascan_ig_curve.isVisible()
 
     # The same limits apply to 2D slices, overlays and PyVista volumes.
-    from octsim.gui.display_ranges import DisplayRanges
     from unittest.mock import patch
+
+    from octsim.gui.display_ranges import DisplayRanges
 
     def edit(dialog):
         auto, lo, hi = dialog.controls[qv._range_key("Doppler")]

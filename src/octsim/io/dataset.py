@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 import numpy as np
@@ -71,6 +72,7 @@ def save_dataset_h5(result: SimulationResult, path: str | Path) -> Path:
         # Save flow_preview only if already computed (never block file save on a remote service)
         if result.flow_volume is not None:
             ds = f.create_dataset("flow_preview", data=result.flow_volume, compression="gzip", compression_opts=3)
+            f.create_dataset("flow_config_json", data=json.dumps(result.flow_config))
             ds.attrs["flow_method"] = result.flow_method
             ds.attrs["flow_signed"] = bool(result.flow_signed)
             ds.attrs["flow_unit"] = result.flow_unit
@@ -132,6 +134,7 @@ def load_dataset_h5(path: str | Path) -> SimulationResult:
             ss_structure_db=ss,
             ms_structure_db=ms,
             flow_volume=fv,
+            flow_config=json.loads(f["flow_config_json"][()]) if "flow_config_json" in f else None,
             flow_method=flow_method,
             flow_signed=flow_signed,
             flow_unit=flow_unit,
@@ -174,6 +177,7 @@ def save_dataset_npz(result: SimulationResult, path: str | Path) -> Path:
         arrays["ms_structure_db"] = result.ms_structure_db
     if result.flow_volume is not None:
         arrays["flow_preview"] = result.flow_volume
+        arrays["flow_config_json"] = json.dumps(result.flow_config)
         arrays["flow_method"] = result.flow_method
         arrays["flow_signed"] = np.bool_(result.flow_signed)
         arrays["flow_unit"] = result.flow_unit

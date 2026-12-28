@@ -50,6 +50,7 @@ class SimulationResult:
     ss_structure_db: np.ndarray | None = None
     ms_structure_db: np.ndarray | None = None
     flow_volume: np.ndarray | None = None
+    flow_config: dict | None = None
     flow_method: str = ""
     flow_signed: bool = True
     flow_unit: str = ""
@@ -75,25 +76,38 @@ def compute_flow_volume(
     scan_mode: str = "bscan_doppler",
     *,
     n_bscan_repeats: int = 1,
+    y_um: np.ndarray | None = None,
     provider: ReconstructionProvider | None = None,
     interferogram: np.ndarray | None = None,
     progress_cb=None,
     cancel_event=None,
 ) -> FlowReconstructionResult | None:
     """Delegate flow reconstruction of a 3D OCT volume ``(N_b, N_z, N_x)`` to a provider."""
+    repeats = int(n_bscan_repeats)
+    if scan_mode == "bscan_doppler":
+        repeats = 1
+    elif scan_mode == "bm_scan_octa":
+        repeats = max(2, repeats)
+    if y_um is not None:
+        positions = np.asarray(y_um)
+        if repeats < 1 or positions.shape != (len(complex_oct),) or len(positions) % repeats:
+            raise ValueError("Incomplete acquisition groups")
+        groups = positions.reshape(-1, repeats)
+        if not np.all(groups == groups[:, :1]):
+            raise ValueError("All repeats must share the same slow-axis position")
     owns_provider = provider is None
     active = create_provider(recon_cfg) if provider is None else provider
     params = dict(recon_cfg.algorithm_params or {})
     motion = "raw" if recon_cfg.motion_corr == "off" else recon_cfg.motion_corr
-    params.setdefault("motion", motion)
-    eff_repeats = max(2, int(n_bscan_repeats)) if scan_mode == "bm_scan_octa" else max(1, int(n_bscan_repeats))
+    if recon_cfg.flow_method not in {"struct", "sparse", "sparse_vis", "sparse_adaptive"} and not recon_cfg.flow_method.startswith("bm_"):
+        params.setdefault("motion", motion)
     try:
         return active.reconstruct_volume(
             complex_oct,
             algorithm=recon_cfg.flow_method,
             params=params,
             scan_mode=scan_mode,
-            n_bscan_repeats=eff_repeats,
+            n_bscan_repeats=repeats,
             interferogram_3d=interferogram,
             progress_cb=progress_cb,
             cancel_event=cancel_event,
@@ -168,7 +182,6 @@ def run_simulation(
     gt_ang = np.full((n_b, n_z, n_x), np.nan, dtype=np.float32)
     gt_dphi = np.zeros((n_b, n_z, n_x), dtype=np.float32)
 
-    n_ref = float(config.tissue.layers[0].n_medium) if config.tissue.layers else config.tissue.n_background
     for b in range(n_b):
         _check_cancel()
         gt_b = extract_bscan_ground_truth(
@@ -178,7 +191,9 @@ def run_simulation(
             z_opl_um,
             config.optics.dt_aline_s,
             config.source.center_wavelength_um,
-            n_ref=n_ref,
+            motion_dx_um=out.trajectory.dx_um[b],
+            motion_dy_um=out.trajectory.dy_um[b],
+            motion_dz_um=out.trajectory.dz_um[b],
         )
         gt_lbl[b] = gt_b["tissue_labels"]
         gt_mask[b] = gt_b["vessel_mask"]
@@ -196,6 +211,7 @@ def run_simulation(
             config.recon,
             config.optics.scan_mode,
             n_bscan_repeats=config.optics.n_bscan_repeats,
+            y_um=out.trajectory.scan_y_um,
             provider=provider,
             interferogram=out.interferogram,
             progress_cb=lambda f, msg: _report(0.93 + 0.06 * f, msg),
@@ -208,7 +224,7 @@ def run_simulation(
 
     total_elapsed = time.perf_counter() - t_start
     result = SimulationResult(
-        config=config,
+        config=config.model_copy(deep=True),
         interferogram=out.interferogram,
         complex_oct=complex_oct,
         structure_db=structure_db,
@@ -231,6 +247,7 @@ def run_simulation(
         ss_structure_db=ss_db,
         ms_structure_db=ms_db,
         flow_volume=flow_res.values if flow_res is not None else None,
+        flow_config=flow_res.config if flow_res else None,
         flow_method=flow_res.algorithm if flow_res is not None else "",
         flow_signed=flow_res.signed if flow_res is not None else True,
         flow_unit=flow_res.unit if flow_res is not None else "",

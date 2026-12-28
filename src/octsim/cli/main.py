@@ -88,10 +88,18 @@ def main(argv: list[str] | None = None) -> int:
 
         print(f"Saved dataset to {out} ({result.elapsed_s:.2f} s)")
         if result.flow_volume is not None:
+            config = result.flow_config or {}
+            resolved = config.get("slices", [config])[0]
+            interval = None
+            if result.flow_unit == "rad / B-scan":
+                interval = (result.t_s[1, 0] - result.t_s[0, 0]) * cfg.optics.scan_rate_hz
             metrics = evaluate_flow_metrics(
                 result.flow_volume[0],
                 result.ground_truth_for_bscan(0),
                 signed=result.flow_signed,
+                unit=result.flow_unit,
+                lag=int(resolved.get("lag", 1)),
+                repeat_interval_lines=interval,
             )
             print(f"B-scan 0 flow metrics ({result.flow_provider}/{result.flow_method}):", {k: round(v, 4) for k, v in metrics.items()})
         else:

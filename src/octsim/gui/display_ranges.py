@@ -1,6 +1,7 @@
 """Per-signal display limits for image and volume rendering."""
 from PySide6 import QtWidgets as W
 
+
 class LimitBox(W.QDoubleSpinBox):
     def __init__(self, value, minimum=-1e12):
         super().__init__()

@@ -121,7 +121,8 @@ octsim.save_dataset_h5(result, "doppler_cscan.h5")
 | `complex_oct` | `(N_b, N_z, N_x)` | `complex64` | Reconstructed complex depth-resolved OCT field |
 | `structure_db` | `(N_b, N_z, N_x)` | `float32` | Log-magnitude OCT structure (99.8th pct = 0 dB) |
 | `ss_structure_db`, `ms_structure_db` | `(N_b, N_z, N_x)` | `float32` | Optional SS / MS decomposition (shared reference) |
-| `flow_preview` | `(N_b, N_z, N_x)` | `float32` | Optional flow preview computed via configured provider |
+| `flow_preview` | `(N_maps, N_z, N_x)` | `float32` | One map per input frame for single-frame methods or per slow-axis position for BM methods. NaN marks unsupported samples. |
+| `flow_config_json` | scalar | JSON | Resolved reconstruction settings, including per-slice configurations for streamed volumes |
 | `axes/z_opl_um`, `x_um`, `y_um`, `k_rad_um`, `lambda_um`, `t_s` | 1D / 2D | `float64` | Physical coordinate axes and exact A-line timestamps |
 | `gt/tissue_labels` | `(N_b, N_z, N_x)` | `uint8` | OPL-aligned tissue labels (`0`=bg, `200`=wall, `201`=blood) |
 | `gt/vessel_mask` | `(N_b, N_z, N_x)` | `bool` | Blood lumen mask |
@@ -131,7 +132,11 @@ octsim.save_dataset_h5(result, "doppler_cscan.h5")
 | `gt/expected_dphi_rad` | `(N_b, N_z, N_x)` | `float32` | Analytical `-4π n v_z Δt / λ₀` per adjacent A-line |
 | `gt/motion_{dx,dy,dz}_um`, `gt/phase_jitter_rad` | `(N_b, N_x)` | `float64` | Injected bulk motion and clock jitter ground truth |
 
-Full simulation parameters are stored in root attribute `config_json`.
+Full simulation parameters are stored in root attribute `config_json`. BM inputs must contain contiguous repeated frames at each slow-axis position. The BM preset uses inter-frame amplitude decorrelation. For BM output map i, use the group beginning at frame i × repeat_b. Raw axes and references retain all repeats.
+
+The API preserves OCTLAB acquisition indices. Use finite samples for analysis. The seven reserved trailing positions and unsampled step-8 columns are missing on an unpadded grid. Only the viewer expands sparse columns and BM repeats. Short inputs below the 128-line minimum and incomplete step-8 blocks still need edge padding, which can influence nearby filtering.
+
+To evaluate phase, pass the output unit and lag to `evaluate_flow_metrics`. For inter-frame phase also supply `repeat_interval_lines` from timestamps divided by the A-line period. Signed response maps have no phase MAE. The Doppler reference is a local flow prediction at motion-adjusted coordinates and excludes bulk motion and detector noise.
 
 ## Built-in Presets (`configs/`)
 

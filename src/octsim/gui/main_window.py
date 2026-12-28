@@ -494,6 +494,7 @@ class MainWindow(W.QMainWindow):
             return
         cfg = self.params.build_config()
         res = self._result
+        self._pending_flow_config = cfg.recon.model_copy(deep=True)
         self._cancel.clear()
         self._set_busy(True)
         self.progress_bar.setValue(0)
@@ -508,6 +509,7 @@ class MainWindow(W.QMainWindow):
                     cfg.recon,
                     res.config.optics.scan_mode,
                     n_bscan_repeats=res.config.optics.n_bscan_repeats,
+                    y_um=res.y_um,
                     provider=self._recon_provider,
                     interferogram=res.interferogram,
                     progress_cb=lambda f, msg: self.progressed.emit(f, msg),
@@ -526,6 +528,8 @@ class MainWindow(W.QMainWindow):
         self._executor.submit(_worker)
 
     def _on_flow_ready(self, flow_res: FlowReconstructionResult | None) -> None:
+        if self._result is not None and flow_res is not None:
+            self._result.config.recon = self._pending_flow_config
         self.quad_view.update_flow_result(flow_res)
         self._set_busy(False)
         self.progress_bar.setValue(100)

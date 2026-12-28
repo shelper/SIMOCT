@@ -179,6 +179,7 @@ def _return_path_attenuation(
     dist_max: float,
     labels: np.ndarray,
     n_med: np.ndarray,
+    dn: np.ndarray,
     mu_a: np.ndarray,
     mu_s: np.ndarray,
     dz: float,
@@ -209,12 +210,12 @@ def _return_path_attenuation(
         s_exit, _ = _ray_voxel_exit(x, y, z, ux, uy, uz, ix, iy, iz, x_min, y_min, dx, dy, dz)
         rem = dist_max - traveled
         if s_exit >= rem:
-            opl += rem * n_med[lbl]
+            opl += rem * (n_med[lbl] + dn[iz, iy, ix])
             tau += rem * (mu_a[lbl] + mu_s[lbl])
             break
 
         step = s_exit + eps
-        opl += s_exit * n_med[lbl]
+        opl += s_exit * (n_med[lbl] + dn[iz, iy, ix])
         tau += s_exit * (mu_a[lbl] + mu_s[lbl])
         x += step * ux
         y += step * uy
@@ -399,6 +400,7 @@ def _trace_bscan_kernel(
     opl_top: np.ndarray,
     att_top: np.ndarray,
     n_med: np.ndarray,
+    dn: np.ndarray,
     mu_a: np.ndarray,
     mu_s: np.ndarray,
     r_eff: np.ndarray,
@@ -509,7 +511,7 @@ def _trace_bscan_kernel(
             z_mid = (iz + 0.5) * dz
             in_col = 0 <= ix_c < nx and 0 <= iy_c < ny
             lbl_c = labels[iz, iy_c, ix_c] if in_col else 0
-            n_cur = n_med[lbl_c]
+            n_cur = n_med[lbl_c] + dn[iz, iy_c, ix_c] if in_col else n_bg
             mu_t_cur = mu_a[lbl_c] + mu_s[lbl_c]
 
             # Fresnel specular reflection at refractive-index interface
@@ -554,7 +556,7 @@ def _trace_bscan_kernel(
                     if v_lbl != 0 and (not is_dyn_mat[v_lbl]) and mu_s[v_lbl] > 0.0 and r_eff[v_lbl] > 0.0:
                         re_s = r_eff[v_lbl]
                         pb_s = p_back_table[v_lbl]
-                        n_v = n_med[v_lbl]
+                        n_v = n_med[v_lbl] + dn[iz, niy, nix]
                         mu_t_v = mu_a[v_lbl] + mu_s[v_lbl]
                         s_scale = 2.0 * (re_s / w0) * pb_s
                         start = stat_offsets[v_lin]
@@ -579,7 +581,7 @@ def _trace_bscan_kernel(
 
                     # Dynamic blood scatterers (check neighboring z slabs to catch axial advection)
                     if re_blood > 0.0:
-                        n_b = n_med[blood_lbl]
+                        n_b = n_med[blood_lbl] + dn[iz, niy, nix]
                         mu_t_b = mu_a[blood_lbl] + mu_s[blood_lbl]
                         d_scale = 2.0 * (re_blood / w0) * pb_blood
                         for niz in range(dz0, dz1 + 1):
@@ -638,7 +640,7 @@ def _trace_bscan_kernel(
                         break
 
                     lbl = labels[iz, iy, ix]
-                    n_cur = n_med[lbl]
+                    n_cur = n_med[lbl] + dn[iz, iy, ix]
                     mu_a_cur = mu_a[lbl]
                     mu_s_cur = mu_s[lbl]
                     s_exit, _ = _ray_voxel_exit(x, y, z, ux, uy, uz, ix, iy, iz, x_min, y_min, dx, dy, dz)
@@ -688,7 +690,7 @@ def _trace_bscan_kernel(
                                     )
                                     ret_att, ret_opl = _return_path_attenuation(
                                         x, y, z, ux_d, uy_d, uz_d, dist_d,
-                                        labels, n_med, mu_a, mu_s, dz, dy, dx, x_min, y_min,
+                                        labels, n_med, dn, mu_a, mu_s, dz, dy, dx, x_min, y_min,
                                     )
                                     amp_ms = (
                                         weight_m
@@ -772,7 +774,7 @@ class FullWaveMCEngine:
         if cfg.engine.n_threads > 0:
             numba.set_num_threads(cfg.engine.n_threads)
 
-        phantom_fov_y = ph.shape[1] * float(ph.voxel_size_um[1])
+        phantom_fov_y = (ph.shape[1] - 1) * float(ph.voxel_size_um[1])
         traj = generate_motion_trajectory(cfg.optics, cfg.motion, seed=cfg.engine.seed, fov_y_um=phantom_fov_y)
         n_bscan, n_alines = traj.t_s.shape
         n_k = cfg.source.n_k
@@ -913,6 +915,7 @@ class FullWaveMCEngine:
                         opl_top,
                         att_top,
                         ph.materials.n_medium,
+                        ph.dn_field,
                         ph.materials.mu_a_um_inv,
                         mu_s_tbl,
                         r_eff_tbl,
@@ -1033,7 +1036,7 @@ class FullWaveMCEngine:
 
     @staticmethod
     def _precompute_column_opl(ph: Phantom3D) -> np.ndarray:
-        n_vox_vol = ph.materials.n_medium[ph.labels]
+        n_vox_vol = ph.materials.n_medium[ph.labels] + ph.dn_field
         dz_f = float(ph.voxel_size_um[0])
         opl_top = np.zeros_like(n_vox_vol, dtype=np.float64)
         opl_top[1:] = np.cumsum(n_vox_vol[:-1] * dz_f, axis=0)

@@ -336,7 +336,7 @@ def preset_bm_scan_octa() -> SimulationConfig:
             separate_ss_ms=True,
             seed=101,
         ),
-        recon=ReconConfig(flow_method="decorrelation", motion_corr="common"),
+        recon=ReconConfig(flow_method="bm_amp_decorr", motion_corr="common"),
     )
 
 

@@ -186,6 +186,6 @@ recon:
   provider: pimlab_grpc
   provider_endpoint: 127.0.0.1:50051
   provider_timeout_s: 60.0
-  flow_method: decorrelation
+  flow_method: bm_amp_decorr
   motion_corr: common
   algorithm_params: {}
