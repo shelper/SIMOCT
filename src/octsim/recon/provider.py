@@ -65,6 +65,7 @@ class AlgorithmDescriptor:
     parameters: list[AlgorithmParam] = field(default_factory=list)
     defaults: dict[str, Any] = field(default_factory=dict)
     multi_bscan: bool = False
+    revision: str = ""
 
 
 @dataclass
@@ -82,6 +83,7 @@ class FlowReconstructionResult:
     provider_id: str
     config: dict[str, Any] = field(default_factory=dict)
     metrics: dict[str, Any] | None = None
+    cached: bool = False
 
 
 class ReconstructionProvider(ABC):
@@ -178,6 +180,10 @@ class ReconstructionProvider(ABC):
             config=dict(last_res.config),
             metrics=last_res.metrics,
         )
+
+    def set_result_cache_limit(self, limit_mib: int) -> None:
+        """Set the optional disk budget for providers that store reconstruction results."""
+        return None
 
     def clear_cache(self) -> None:
         """Release any cached server-side sessions or metadata."""
@@ -285,4 +291,6 @@ def create_provider(recon_cfg: ReconConfig) -> ReconstructionProvider:
     pid = str(recon_cfg.provider)
     if pid not in _PROVIDERS:
         raise ValueError(f"Unknown reconstruction provider '{pid}'. Available: {list(_PROVIDERS.keys())}")
-    return _PROVIDERS[pid](recon_cfg.provider_endpoint, float(recon_cfg.provider_timeout_s))
+    provider = _PROVIDERS[pid](recon_cfg.provider_endpoint, float(recon_cfg.provider_timeout_s))
+    provider.set_result_cache_limit(recon_cfg.result_cache_mib)
+    return provider

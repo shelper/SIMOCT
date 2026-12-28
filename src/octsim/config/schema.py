@@ -366,6 +366,7 @@ class ReconConfig(BaseModel):
     provider: str = "pimlab_grpc"
     provider_endpoint: str = "127.0.0.1:50051"
     provider_timeout_s: float = Field(60.0, gt=0.0, le=600.0)
+    result_cache_mib: int = Field(512, ge=0, le=1048576)
     flow_method: str = "dls_pim"
     motion_corr: MotionCorrMode = "common"
     algorithm_params: dict[str, Any] = Field(default_factory=dict)

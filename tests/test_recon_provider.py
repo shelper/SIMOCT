@@ -183,6 +183,8 @@ def test_unreachable_pimlab_graceful_degradation():
 
 class _MockServicer(pb_grpc.ReconstructionServiceServicer):
     def __init__(self) -> None:
+        self.revision = "mock-v1"
+        self.reconstruct_calls = 0
         self.create_session_calls = 0
         self.volume_calls = 0
         self.last_padded_shape: tuple[int, int] | None = None
@@ -216,6 +218,7 @@ class _MockServicer(pb_grpc.ReconstructionServiceServicer):
             catalog_json=json.dumps(
                 {
                     "schema_version": "1.0.0",
+                    "revision": self.revision,
                     "algorithms": [
                         {
                             "id": "mock_pim",
@@ -300,6 +303,7 @@ class _MockServicer(pb_grpc.ReconstructionServiceServicer):
         return pb.DeleteSessionResponse(deleted=self.sessions.pop(request.session_id, None) is not None)
 
     def ReconstructStream(self, request, context):
+        self.reconstruct_calls += 1
         if request.WhichOneof("input") == "session_id":
             arr = self.sessions.get(request.session_id)
             if arr is None:
@@ -398,7 +402,8 @@ class _MockServicer(pb_grpc.ReconstructionServiceServicer):
         yield pb.VolumeEvent(total_elapsed_ms=10)
 
 
-def test_pimlab_grpc_mock_padding_session_stream_and_cancel():
+def test_pimlab_grpc_mock_padding_session_stream_and_cancel(tmp_path, monkeypatch):
+    monkeypatch.setattr("octsim.recon.result_cache.cache_directory", lambda: tmp_path)
     server = grpc.server(futures.ThreadPoolExecutor(max_workers=2))
     servicer = _MockServicer()
     pb_grpc.add_ReconstructionServiceServicer_to_server(servicer, server)
@@ -431,15 +436,27 @@ def test_pimlab_grpc_mock_padding_session_stream_and_cancel():
             assert r1.config == {"scale": 2.0, "motion": "raw"}
             assert 0.5 in events
 
-            # Second call on the same B-scan reuses cached session!
+            with PimlabGrpcProvider(f"127.0.0.1:{port}") as reopened:
+                hit = reopened.reconstruct_bscan(bscan.copy(), algorithm="mock_pim", params={"motion": "raw", "scale": 2.0})
+                assert hit.cached and hit.config == r1.config and hit.unit == r1.unit
+                np.testing.assert_array_equal(hit.values, r1.values)
+                assert servicer.reconstruct_calls == 1
+            # A different parameter set reuses the session but requires another reconstruction.
             r2 = prov.reconstruct_bscan(bscan, algorithm="mock_pim", params={"scale": 0.5})
             assert servicer.create_session_calls == 1
+            assert servicer.reconstruct_calls == 2
+            servicer.revision = "mock-v2"
+            assert not prov.reconstruct_bscan(bscan, algorithm="mock_pim", params={"scale": 0.5}).cached
+            assert servicer.reconstruct_calls == 3
             np.testing.assert_allclose(r2.values, 0.25 * r1.values, rtol=1e-5, atol=1e-5)
 
             # 3D C-scan volume streaming via ReconstructVolume (repeat_b=1)
             vol = np.stack([bscan, bscan * 1.1, bscan * 0.9], axis=0)
             vol_res = prov.reconstruct_volume(vol, algorithm="mock_pim", params={"scale": 1.0})
             assert vol_res is not None and vol_res.values.shape == (3, 64, 32)
+            hit = prov.reconstruct_volume(vol.copy(), algorithm="mock_pim", params={"scale": 1.0})
+            assert hit.cached
+            np.testing.assert_array_equal(hit.values, vol_res.values)
             assert servicer.volume_calls == 1
             assert servicer.last_volume_header is not None and servicer.last_volume_header["repeat_b"] == 1
 
@@ -452,6 +469,16 @@ def test_pimlab_grpc_mock_padding_session_stream_and_cancel():
             assert servicer.last_volume_header["repeat_b"] == 3
             assert servicer.last_volume_header["bm_octa"] == {"sz": 1.5}
             np.testing.assert_allclose(bm_res.values[0], bm_res.values[1])
+            hit = prov.reconstruct_volume(vol, algorithm="bm_mock", params={"sz": 1.5},
+                                          scan_mode="bm_scan_octa", n_bscan_repeats=3)
+            assert hit.cached and servicer.volume_calls == 2
+            vol[-1, -1, -1] += 1
+            assert not prov.reconstruct_volume(vol, algorithm="mock_pim", params={"scale": 1.0}).cached
+            assert servicer.volume_calls == 3
+            prov.clear_cache()
+            assert not prov.reconstruct_bscan(bscan, algorithm="mock_pim", params={"scale": 0.5}).cached
+            prov.set_result_cache_limit(0)
+            assert not prov.reconstruct_bscan(bscan, algorithm="mock_pim", params={"scale": 0.5}).cached
 
             cancel = threading.Event()
             cancel.set()
@@ -466,7 +493,13 @@ PIMLAB_CLI = Path(__file__).resolve().parents[2] / "OCTLAB/octlab.py"
 
 
 @pytest.mark.skipif(not (PIMLAB_PY.exists() and PIMLAB_CLI.exists()), reason="Local PIMLab-2.0 venv not installed")
-def test_live_pimlab_grpc_end_to_end_reconstruction():
+def test_live_pimlab_grpc_end_to_end_reconstruction(tmp_path, monkeypatch):
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+    monkeypatch.setattr("octsim.recon.result_cache.cache_directory", lambda: tmp_path / "cache")
+    flags = tmp_path / "octlab" / "algorithms.json"
+    flags.parent.mkdir()
+    published = ("psm", "pim", "dls_pim", "pim_cnn", "uni_pim_cnn", "decorrelation", "bm_complex_decorr")
+    flags.write_text(json.dumps(dict.fromkeys(published, "stable")))
     port = _find_free_port()
     proc = subprocess.Popen(
         [str(PIMLAB_PY), str(PIMLAB_CLI), "serve", "--host", "127.0.0.1", "--port", str(port), "--workers", "2"],
@@ -493,6 +526,8 @@ def test_live_pimlab_grpc_end_to_end_reconstruction():
 
             algs = prov.list_algorithms(timeout=5.0)
             alg_ids = {a.id for a in algs}
+            assert alg_ids == set(published)
+            assert all(a.description.strip() for a in algs)
             for expected in ("pim", "dls_pim", "uni_pim_cnn", "decorrelation", "bm_complex_decorr"):
                 assert expected in alg_ids
 
@@ -530,6 +565,15 @@ def test_live_pimlab_grpc_end_to_end_reconstruction():
             vres = prov.reconstruct_volume(vol2, algorithm="pim", params={"motion": "common"}, scan_mode="cscan_3d")
             assert vres is not None and vres.values.shape == vol2.shape
             assert np.all(np.isfinite(vres.values))
+
+            bm = prov.reconstruct_volume(vol2, algorithm="bm_complex_decorr",
+                                         scan_mode="bm_scan_octa", n_bscan_repeats=2)
+            assert bm is not None and bm.values.shape == vol2.shape
+            assert np.all(np.isfinite(bm.values))
+            assert prov.reconstruct_bscan(c2d, algorithm="pim", params={"motion": "common"}).cached
+            flags.write_text("{}")
+            with pytest.raises(ProviderUnavailableError, match="not published"):
+                prov.reconstruct_bscan(c2d, algorithm="pim", params={"motion": "common"})
     finally:
         proc.terminate()
         try:
@@ -537,6 +581,15 @@ def test_live_pimlab_grpc_end_to_end_reconstruction():
         except subprocess.TimeoutExpired:
             proc.kill()
             proc.wait(timeout=5.0)
+
+
+def test_default_tensor_order():
+    field = np.arange(12, dtype=np.float32).reshape(3, 4)
+    tensor = _encode_tensor(field)
+    layout = json.loads(tensor.layout_json)
+    del layout["order"], layout["byteorder"]
+    tensor.layout_json = json.dumps(layout)
+    np.testing.assert_array_equal(_decode_tensor(tensor), field)
 
 
 def test_offline_psm_fallback_and_endpoint_normalization():

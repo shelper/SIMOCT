@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import Any
 
 from PySide6 import QtWidgets as W
-from PySide6.QtCore import Signal
+from PySide6.QtCore import Qt, Signal
 
 from octsim.config.schema import (
     ExplicitVesselConfig,
@@ -321,7 +321,22 @@ class ParamsPanel(W.QWidget):
         r_form.addRow("Endpoint:", self.provider_endpoint)
         r_form.addRow(self.connect_btn)
         r_form.addRow("Status:", self.provider_status_label)
+        cache_row = W.QHBoxLayout()
+        self.result_cache_mib = make_int_spin(512, 0, 1048576, 64)
+        self.result_cache_mib.setSuffix(" MiB")
+        self.result_cache_mib.setSpecialValueText("Off")
+        self.result_cache_mib.setKeyboardTracking(False)
+        self.result_cache_mib.setToolTip("Local OCTLAB results. The oldest saved results are removed first.")
+        self.clear_results_btn = W.QPushButton("Clear cache")
+        cache_row.addWidget(self.result_cache_mib)
+        cache_row.addWidget(self.clear_results_btn)
+        r_form.addRow("Result cache:", cache_row)
         r_form.addRow("Algorithm:", self.flow_method)
+        self.algorithm_description = W.QLabel()
+        self.algorithm_description.setTextFormat(Qt.PlainText)
+        self.algorithm_description.setWordWrap(True)
+        self.algorithm_description.setStyleSheet("color:#9bd8ce; padding:3px;")
+        r_form.addRow(self.algorithm_description)
         r_form.addRow(self.dynamic_params_container)
         lay.addWidget(r_box)
         lay.addStretch(1)
@@ -376,6 +391,10 @@ class ParamsPanel(W.QWidget):
                     self._preferred_flow_method = target
             else:
                 placeholder = "Local PSM (provider='none')" if status.provider_id == "none" else "Local PSM (server offline)"
+                self.algorithm_description.clear()
+                if status.connected and status.provider_id != "none":
+                    placeholder = "Local PSM (no published flow algorithms)"
+                    self.algorithm_description.setText("Mark a flow algorithm Stable in OCTLAB, then click Connect / Refresh.")
                 self.flow_method.addItem(placeholder, userData="")
                 self.flow_method.setEnabled(False)
         finally:
@@ -411,6 +430,8 @@ class ParamsPanel(W.QWidget):
         desc = self._alg_catalog.get(alg_id)
         if desc is None:
             return
+        note = " Requires repeated B-scans." if desc.multi_bscan else ""
+        self.algorithm_description.setText(f"{desc.label} — {desc.description}{note}")
         for p in desc.parameters:
             if p.key == "bank":
                 continue
@@ -647,6 +668,7 @@ class ParamsPanel(W.QWidget):
                 self.provider_combo.addItem(rc.provider)
             self.provider_combo.setCurrentText(rc.provider)
             self.provider_endpoint.setText(rc.provider_endpoint)
+            self.result_cache_mib.setValue(rc.result_cache_mib)
             self._preferred_flow_method = rc.flow_method
             if self.flow_method.isEnabled() and rc.flow_method in self._alg_catalog:
                 match_idx = self.flow_method.findData(rc.flow_method)
@@ -742,6 +764,7 @@ class ParamsPanel(W.QWidget):
         cfg.engine.seed = self.seed.value()
 
         cfg.recon.provider = self.provider_combo.currentText().strip() or "pimlab_grpc"
+        cfg.recon.result_cache_mib = self.result_cache_mib.value()
         cfg.recon.provider_endpoint = self.provider_endpoint.text().strip() or "127.0.0.1:50051"
         alg = str(self.flow_method.currentData() or "").strip() if self.flow_method.isEnabled() else ""
         cfg.recon.flow_method = alg or self._preferred_flow_method or "psm"

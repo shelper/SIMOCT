@@ -33,9 +33,28 @@ The original MATLAB + ANSI C implementation is preserved intact under [`legacy/`
   - Flow reconstruction is delegated to registered `ReconstructionProvider` backends (`pimlab_grpc` for OCTLAB's gRPC service, or `none` for pure simulation mode). The Engine tab dynamically populates available algorithms solely from the connected server.
 - **Self-Describing Standard Outputs**: Exports standard HDF5 (`.h5`) and `.npz` datasets with raw interferograms, reconstructed complex OCT, structure (dB), optional SS/MS components and flow volumes, pixel-aligned ground truth, motion trajectories, and full JSON config provenance.
 
+### Reuse OCTLAB reconstruction results
+
+In **Engine → Reconstruction Service Provider**, set **Result cache** to a size in MiB. The default is 512 MiB. Enter 0 to disable reads and writes. **Clear cache** deletes saved local results across endpoints, including when the server is offline. The budget is saved with the simulation configuration as `recon.result_cache_mib`. Use 0 and clear existing files on shared computers.
+
+- SIMOCT caches successful OCTLAB B-scans, C-scans and repeated BM-scan results between runs. It still simulates the input when requested and checks the live catalog before reusing a result. A hit skips the scan upload and reconstruction. The GUI reports a cache hit when refreshing flow. Python clients can check `result.cached`.
+- The key covers all complex OCT samples, array shape and dtype, endpoint, server revision and the normalized reconstruction request including the algorithm, sampling and repeat grouping. Changing display limits or dictionary key order does not require new reconstruction. Older servers without a revision use their service version, schema version and algorithm defaults. Clear the cache manually if such a server changes without a version bump.
+- If a new result would exceed the limit, SIMOCT removes the oldest saved entries first. Reading an entry does not renew its age. Oversized entries, unavailable storage or low free space skip the write. Failed and cancelled requests are excluded.
+- The files contain numerical output maps and metadata. Treat them as sensitive derived data. They are unencrypted and stored under `simoct/reconstruction-v1` in the user's cache folder (`$XDG_CACHE_HOME` or `~/.cache` on Linux, `~/Library/Caches` on macOS, `%LOCALAPPDATA%` on Windows). No raw OCT input is written by this cache.
+
+### Adjusting image and volume contrast
+
+After loading a phantom or simulation, select **Display ranges…** beside **Fit View**. Clear **Auto** on a signal, set its limits and click **OK**. Signed signals use a positive maximum and its negative minimum to keep zero at the center of the color scale. Recheck **Auto** to restore the calculated range.
+
+The B-scan, C-scan and 3D views share these limits for the current window. Overlays use the dB and flow ranges together. Flow settings are separate for each algorithm and unit. Tissue labels use fixed categorical colors. Display changes leave the A-scan, reconstruction and exported data unchanged.
+
 ### Connecting to OCTLAB Reconstruction Service
 
-Start PIMLab's gRPC server in another terminal:
+In the OCTLAB desktop app, open **Service → Algorithm status…**, mark the desired methods **Stable**, and save. All methods start Experimental. Click **Connect / Refresh** in the Engine tab. The selected method's description appears below the selector. If the service has no published flow algorithms the GUI uses local PSM. Publish `dls_pim` to run the CLI example below.
+
+SimOCT sends complex depth fields (`domain=field`) to OCTLAB. Each frame uses [depth pixels, A-lines] in C order with little-endian complex64 samples. The provider supplies the dimensions, byte count and sampling step automatically. For BM scans it also supplies the repeat count. The provider accepts schema 2.0.0 layouts with omitted order fields and earlier layouts with explicit values.
+
+Start OCTLAB in another terminal.
 
 ```bash
 cd /home/zyuan/Downloads/OCTLAB

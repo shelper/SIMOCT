@@ -12,7 +12,6 @@ Follows the canonical Draft 2020-12 JSON Schema wire contract (``octlab.proto``)
 from __future__ import annotations
 
 import contextlib
-import hashlib
 import json
 import threading
 from collections import OrderedDict
@@ -34,6 +33,7 @@ from octsim.recon.provider import (
 )
 from octsim.recon.providers._pimlab_proto import octlab_pb2 as pb
 from octsim.recon.providers._pimlab_proto import octlab_pb2_grpc as pb_grpc
+from octsim.recon.result_cache import DEFAULT_MIB, ResultCache, fingerprint, result_key
 
 DEFAULT_MAX_MB = 256
 _STEP_8_ALGORITHMS = frozenset({"state", "gate", "head"})
@@ -77,7 +77,7 @@ def _decode_tensor(msg: pb.BinaryTensor) -> np.ndarray:
     if not msg.layout_json:
         return np.empty((0, 0), dtype=np.float32)
     layout = json.loads(msg.layout_json)
-    if not isinstance(layout, dict) or layout.get("order") != "C" or layout.get("byteorder") != "<":
+    if not isinstance(layout, dict) or layout.get("order", "C") != "C" or layout.get("byteorder", "<") != "<":
         raise ValueError(f"Unsupported wire tensor layout: {layout!r}")
     dtype_name = layout.get("dtype")
     if dtype_name not in WIRE_DTYPES:
@@ -137,6 +137,7 @@ def _catalog_json_to_descriptors(catalog: dict[str, Any]) -> list[AlgorithmDescr
                 parameters=params,
                 defaults=dict(a.get("defaults") or {}),
                 multi_bscan=bool(a.get("multi_bscan", False)),
+                revision=str(catalog.get("revision") or ""),
             )
         )
     return out
@@ -172,20 +173,6 @@ def _pad_bscan(arr: np.ndarray) -> tuple[np.ndarray, int, int]:
     return np.ascontiguousarray(padded, dtype=np.complex64), target_nz, target_nx
 
 
-def _array_fingerprint(arr: np.ndarray) -> str:
-    h = hashlib.sha1()
-    h.update(str(arr.shape).encode("ascii"))
-    h.update(arr.dtype.str.encode("ascii"))
-    flat = np.ascontiguousarray(arr)
-    mv = memoryview(flat.view(np.uint8))
-    if len(mv) <= 131_072:
-        h.update(mv)
-    else:
-        step = max(1, len(mv) // 65_536)
-        h.update(mv[::step])
-    return h.hexdigest()
-
-
 def _normalize_endpoint(endpoint: str) -> str:
     ep = str(endpoint).strip()
     if not ep:
@@ -212,6 +199,7 @@ class PimlabGrpcProvider(ReconstructionProvider):
         max_mb: int = DEFAULT_MAX_MB,
         max_cached_sessions: int = 4,
         compress: bool = False,
+        result_cache_mib: int = DEFAULT_MIB,
     ) -> None:
         self.endpoint = _normalize_endpoint(endpoint)
         self.timeout_s = float(timeout_s)
@@ -229,6 +217,7 @@ class PimlabGrpcProvider(ReconstructionProvider):
         self._schema_cache: dict[str, Any] | None = None
         self._sessions: OrderedDict[tuple[str, int, int, int], str] = OrderedDict()
         self._closed = False
+        self._results = ResultCache(result_cache_mib)
 
     def get_schema(self, timeout: float = 5.0, *, refresh: bool = False) -> dict[str, Any]:
         """Fetch the live Draft 2020-12 wire and algorithm parameter JSON Schemas."""
@@ -392,6 +381,41 @@ class PimlabGrpcProvider(ReconstructionProvider):
             metrics=metrics,
         )
 
+    def set_result_cache_limit(self, limit_mib: int) -> None:
+        self._results.set_limit(limit_mib)
+
+    def _published_algorithm(self, algorithm, cancel_event):
+        if cancel_event is not None and cancel_event.is_set():
+            raise ReconstructionCancelled("Reconstruction cancelled by user.")
+        # Check publication on every lookup, including after a server restart.
+        catalog = self.list_algorithms(timeout=self.timeout_s, refresh=True)
+        desc = next((a for a in catalog if a.id == algorithm), None)
+        if desc is None:
+            raise ProviderUnavailableError(f"OCTLAB has not published '{algorithm}'. Refresh the algorithm list.")
+        return desc
+
+    def _result_revision(self, desc):
+        if not self._results.limit:
+            return None
+        if desc.revision:
+            return desc.revision
+        # Compatibility with servers predating revision fingerprints.
+        status = self.health()
+        if status.connected:
+            return [status.version, status.schema_version, desc.defaults]
+        return None
+
+    def _lookup(self, revision, data_id, request, shape, progress_cb, cancel_event):
+        if revision is None:
+            return None, None
+        key = result_key(data_id, self.endpoint, revision, request)
+        hit = self._results.get(key, shape)
+        if cancel_event is not None and cancel_event.is_set():
+            raise ReconstructionCancelled("Reconstruction cancelled by user.")
+        if hit is not None and progress_cb is not None:
+            progress_cb(1.0, f"Loaded {hit.algorithm} from local result cache")
+        return key, hit
+
     def reconstruct_bscan(
         self,
         complex_oct_2d: np.ndarray,
@@ -409,7 +433,8 @@ class PimlabGrpcProvider(ReconstructionProvider):
             raise ValueError(f"Expected 2D B-scan array (N_z, N_x), got shape {arr.shape}.")
         n_z, n_x = arr.shape
         step = 8 if algorithm in _STEP_8_ALGORITHMS else 1
-        padded, target_nz, target_nx = _pad_bscan(arr)
+        revision = self._result_revision(self._published_algorithm(algorithm, cancel_event))
+        target_nz, target_nx = max(16, n_z), max(128, n_x + 7)
 
         spec = {
             "name": "octsim_bscan",
@@ -429,7 +454,12 @@ class PimlabGrpcProvider(ReconstructionProvider):
             "compute_metrics": False,
             "continue_on_error": False,
         }
-        cache_key = (_array_fingerprint(arr), target_nz, target_nx, step)
+        data_id = fingerprint(arr)
+        disk_key, hit = self._lookup(revision, data_id, [spec, req_meta], arr.shape, progress_cb, cancel_event)
+        if hit is not None:
+            return hit
+        cache_key = (data_id, target_nz, target_nx, step)
+        padded, _, _ = _pad_bscan(arr)
 
         for attempt in range(2):
             try:
@@ -463,13 +493,18 @@ class PimlabGrpcProvider(ReconstructionProvider):
                     raise RuntimeError(f"OCTLAB stream ended without returning a result for '{algorithm}'.")
                 meta, raw_vals = res_pair
                 aligned = _align_output_shape(raw_vals, n_z, n_x, step)
-                return self._build_flow_result(
+                result = self._build_flow_result(
                     meta,
                     aligned,
                     algorithm=algorithm,
                     fallback_params=clean_params,
                     total_ms=total_ms,
                 )
+                if cancel_event is not None and cancel_event.is_set():
+                    raise ReconstructionCancelled("Reconstruction cancelled by user.")
+                if disk_key is not None:
+                    self._results.put(disk_key, result)
+                return result
             except grpc.RpcError as exc:
                 code = exc.code()
                 if code == grpc.StatusCode.NOT_FOUND and use_session and attempt == 0:
@@ -506,11 +541,8 @@ class PimlabGrpcProvider(ReconstructionProvider):
         if n_b == 0:
             return None
 
-        desc = self._find_descriptor(algorithm)
-        is_bm_alg = bool(desc.multi_bscan) if desc is not None else str(algorithm).startswith("bm_")
-
         # Single B-scan (non-BM): reuse interactive session cache via ReconstructStream
-        if n_b == 1 and not is_bm_alg:
+        if n_b == 1 and not algorithm.startswith("bm_"):
             res = self.reconstruct_bscan(
                 arr[0],
                 algorithm=algorithm,
@@ -522,6 +554,9 @@ class PimlabGrpcProvider(ReconstructionProvider):
             res.values = res.values[None, :, :]
             return res
 
+        desc = self._published_algorithm(algorithm, cancel_event)
+        is_bm_alg = desc.multi_bscan
+        revision = self._result_revision(desc)
         # Determine (n_y, repeat_b) grouping
         if is_bm_alg:
             if scan_mode == "bm_scan_octa":
@@ -569,6 +604,13 @@ class PimlabGrpcProvider(ReconstructionProvider):
         if bm_octa_opts:
             header["bm_octa"] = bm_octa_opts
 
+        disk_key, hit = self._lookup(
+            revision, fingerprint(arr) if revision is not None else None,
+            [header, scan_mode], arr.shape, progress_cb, cancel_event,
+        )
+        if hit is not None:
+            return hit
+
         def _chunk_iter():
             yield pb.VolumeChunk(header_json=json.dumps(header))
             for y_i in range(n_y):
@@ -587,7 +629,7 @@ class PimlabGrpcProvider(ReconstructionProvider):
         out = np.empty((n_b, n_z, n_x), dtype=np.float32)
         last_meta: dict[str, Any] | None = None
         total_ms = 0
-        received_slices = 0
+        received_slices = set()
 
         try:
             stream = self._stub.ReconstructVolume(_chunk_iter(), timeout=self.timeout_s)
@@ -604,6 +646,8 @@ class PimlabGrpcProvider(ReconstructionProvider):
                     )
                 elif which == "slice":
                     y_idx = int(ev.slice.y_index)
+                    if not 0 <= y_idx < n_y or y_idx in received_slices:
+                        raise RuntimeError(f"Invalid or duplicate volume slice {y_idx}")
                     if not ev.slice.results:
                         continue
                     meta, raw_vals = _decode_tensor_result(ev.slice.results[0])
@@ -614,7 +658,7 @@ class PimlabGrpcProvider(ReconstructionProvider):
                     start_b = y_idx * repeat_b
                     out[start_b : start_b + repeat_b] = aligned[None, :, :]
                     last_meta = meta
-                    received_slices += 1
+                    received_slices.add(y_idx)
                 elif which == "total_elapsed_ms":
                     total_ms = int(ev.total_elapsed_ms)
         except grpc.RpcError as exc:
@@ -629,12 +673,12 @@ class PimlabGrpcProvider(ReconstructionProvider):
 
         if cancel_event is not None and cancel_event.is_set():
             raise ReconstructionCancelled("Reconstruction cancelled by user.")
-        if last_meta is None or received_slices < n_y:
+        if last_meta is None or len(received_slices) != n_y:
             raise RuntimeError(
-                f"OCTLAB volume stream returned {received_slices}/{n_y} slices for '{algorithm}'."
+                f"OCTLAB volume stream returned {len(received_slices)}/{n_y} slices for '{algorithm}'."
             )
 
-        return self._build_flow_result(
+        result = self._build_flow_result(
             last_meta,
             out,
             algorithm=algorithm,
@@ -642,7 +686,12 @@ class PimlabGrpcProvider(ReconstructionProvider):
             total_ms=total_ms,
         )
 
+        if disk_key is not None:
+            self._results.put(disk_key, result)
+        return result
+
     def clear_cache(self) -> None:
+        self._results.clear()
         with self._lock:
             sids = list(self._sessions.values())
             self._sessions.clear()

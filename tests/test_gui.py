@@ -21,6 +21,26 @@ from octsim.gui.quad_view import PHANTOM_SIGNAL_OPTIONS, SIM_SIGNAL_OPTIONS
 from octsim.io import run_simulation, save_dataset_h5
 
 
+def test_cache_controls(tmp_path, monkeypatch):
+    from octsim.recon.provider import create_provider
+
+    monkeypatch.setattr("octsim.recon.result_cache.cache_directory", lambda: tmp_path)
+    app = W.QApplication.instance() or W.QApplication([])
+    win = MainWindow()
+    try:
+        win.set_recon_provider(create_provider(win.params.build_config().recon))
+        win.params.result_cache_mib.setValue(3)
+        assert win.params.build_config().recon.result_cache_mib == 3
+        assert win._recon_provider._results.limit == 3 * 1024**2
+        cached = tmp_path / "result-test.npz"
+        cached.touch()
+        win.params.clear_results_btn.click()
+        assert not cached.exists()
+    finally:
+        win.close()
+        app.processEvents()
+
+
 def test_preview_ignores_superseded_and_closed_window_results(monkeypatch):
     app = W.QApplication.instance() or W.QApplication([])
     configure_app(app)
@@ -314,12 +334,16 @@ def test_gui_pyvista_quad_view_tabs_roi_and_coupled_zoom(tmp_path):
         ),
         AlgorithmDescriptor(id="uni_pim_cnn", label="Universal PIM-CNN", description="Mock CNN"),
     ]
+    win.params.set_provider_catalog(mock_st, [])
+    assert not win.params.flow_method.isEnabled()
+    assert "Stable" in win.params.algorithm_description.text()
     win._on_provider_status_ready(mock_st, mock_algs)
     assert win.params.flow_method.isEnabled()
     assert [win.params.flow_method.itemText(i) for i in range(win.params.flow_method.count())] == [
         "dls_pim",
         "uni_pim_cnn",
     ]
+    assert "Mock DLS-PIM" in win.params.algorithm_description.text()
     assert "strength" in win.params._dyn_widgets
     assert "Connected" in win.params.provider_status_label.text()
     assert "2 algs" in win.params.provider_status_label.text()
@@ -353,6 +377,32 @@ def test_gui_pyvista_quad_view_tabs_roi_and_coupled_zoom(tmp_path):
         assert qv.cscan_combo.currentText() == sig
         assert qv.vol3d_combo.currentText() == sig
         assert qv.ascan_ig_curve.isVisible()
+
+    # The same limits apply to 2D slices, overlays and PyVista volumes.
+    from octsim.gui.display_ranges import DisplayRanges
+    from unittest.mock import patch
+
+    def edit(dialog):
+        auto, lo, hi = dialog.controls[qv._range_key("Doppler")]
+        auto.setChecked(False)
+        hi.setValue(0.4)
+        assert lo.value() == -0.4
+        auto, lo, hi = dialog.controls[qv._range_key("Intensity (dB)")]
+        auto.setChecked(False)
+        lo.setValue(-38)
+        hi.setValue(-2)
+        dialog.accept()
+        return dialog.result()
+
+    with patch.object(DisplayRanges, "exec", edit):
+        qv._edit_ranges()
+    assert v3d._levels == (-38, -2)
+    assert v3d._flow_levels == (-0.4, 0.4)
+    qv.bscan_combo.setCurrentText("Doppler")
+    np.testing.assert_allclose(qv.img_bscan.getLevels(), [-0.4, 0.4])
+    np.testing.assert_allclose(qv.img_cscan.getLevels(), [-0.4, 0.4])
+    assert v3d._levels == (-0.4, 0.4)
+    qv.bscan_combo.setCurrentText("Intensity / Doppler Overlay")
 
     # Independent checkable toggles for Signal and I(k) keep A-scan scale & plot geometry fixed
     win.resize(1200, 800)

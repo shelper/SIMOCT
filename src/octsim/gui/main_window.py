@@ -95,6 +95,8 @@ class MainWindow(W.QMainWindow):
         self.params.recon_changed.connect(self._on_params_recon_changed)
         self.params.sim_params_changed.connect(self._on_sim_params_changed)
         self.params.provider_reconnect_requested.connect(self.refresh_recon_provider)
+        self.params.result_cache_mib.valueChanged.connect(self._set_cache_limit)
+        self.params.clear_results_btn.clicked.connect(self._clear_results)
 
         self.quad_view = QuadViewWidget()
 
@@ -236,6 +238,20 @@ class MainWindow(W.QMainWindow):
             with contextlib.suppress(Exception):
                 old.close()
 
+    def _set_cache_limit(self, mib: int) -> None:
+        if self._recon_provider is not None:
+            self._recon_provider.set_result_cache_limit(mib)
+
+    def _clear_results(self) -> None:
+        from octsim.recon.result_cache import ResultCache
+
+        try:
+            ResultCache(0).clear()
+        except OSError as exc:
+            self.status_label.setText(f"Could not clear the result cache: {exc}")
+        else:
+            self.status_label.setText("Cleared local OCTLAB results.")
+
     def refresh_recon_provider(self) -> None:
         cfg = self.params.build_config()
         recon_cfg = cfg.recon.model_copy(deep=True)
@@ -251,6 +267,9 @@ class MainWindow(W.QMainWindow):
                     algs = prov.list_algorithms(timeout=2.0)
                 except Exception:
                     algs = []
+                if not any(a.id != "struct" for a in algs):
+                    prov.close()
+                    prov = create_provider(recon_cfg.model_copy(update={"provider": "none"}))
             if self._closed:
                 prov.close()
             else:
@@ -266,14 +285,19 @@ class MainWindow(W.QMainWindow):
         if self._running or self._pending_phantom_fp is not None:
             return
         if status.connected:
-            if status.provider_id == "none":
+            if status.provider_id != "none" and not self.params.flow_method.isEnabled():
+                self.status_label.setText("No published flow algorithms. Using local PSM.")
+                if self._result is not None:
+                    self.quad_view.update_flow_result(None)
+            elif status.provider_id == "none":
                 self.status_label.setText("Recon disabled — using local offline PSM fallback for Doppler.")
             else:
                 self.status_label.setText(f"Recon ready: {status.name} ({len(algorithms)} algorithms)")
                 if (
                     self._result is not None
                     and not self._running
-                    and self._result.flow_provider != status.provider_id
+                    and (self._result.flow_provider != status.provider_id
+                         or self._result.flow_method != self.params.flow_method.currentData())
                 ):
                     self._schedule_flow_recompute()
         else:
@@ -507,6 +531,8 @@ class MainWindow(W.QMainWindow):
         self.progress_bar.setValue(100)
         if flow_res is None:
             self.status_label.setText("Flow reconstruction disabled — using local offline PSM fallback.")
+        elif flow_res.cached:
+            self.status_label.setText(f"Loaded {flow_res.algorithm} from the local result cache.")
         else:
             self.status_label.setText(
                 f"Flow updated via {flow_res.provider_id} ({flow_res.algorithm}, {flow_res.elapsed_ms} ms)."

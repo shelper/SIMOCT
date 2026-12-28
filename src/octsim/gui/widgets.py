@@ -111,6 +111,7 @@ def compose_structure_flow_rgba(
     is_octa: bool = False,
     db_range: tuple[float, float] = (-55.0, 0.0),
     flow_vmax: float | None = None,
+    flow_range: tuple[float, float] | None = None,
     flow_thresh_frac: float = 0.18,
     struct_floor_db: float = -45.0,
 ) -> np.ndarray:
@@ -118,17 +119,18 @@ def compose_structure_flow_rgba(
     s = np.asarray(struct_db, dtype=np.float32)
     f = np.asarray(flow, dtype=np.float32)
     lo, hi = float(db_range[0]), float(db_range[1])
-    span = max(hi - lo, 1e-6)
+    span = max(hi - lo, 1e-12)
     s_norm = np.clip((np.nan_to_num(s, nan=lo) - lo) / span, 0.0, 1.0)
     gray = (s_norm * 255.0).astype(np.float32)
 
     out_rgb = np.stack([gray, gray, gray], axis=-1)
 
+    if flow_range is not None:
+        flow_vmax = flow_range[1]
     if is_octa:
-        vmax = float(flow_vmax) if flow_vmax is not None else 1.0
-        vmax = max(vmax, 1e-6)
-        f_clean = np.clip(np.nan_to_num(f, nan=0.0), 0.0, vmax)
-        f_mag = f_clean / vmax
+        low = flow_range[0] if flow_range is not None else 0.0
+        high = float(flow_vmax) if flow_vmax is not None else 1.0
+        f_mag = np.clip((np.nan_to_num(f, nan=low) - low) / max(high - low, 1e-12), 0.0, 1.0)
         lut = hot_lut(256).astype(np.float32)
         idx = np.clip((f_mag * 255.0).astype(np.int32), 0, 255)
         f_rgb = lut[idx]
@@ -137,7 +139,7 @@ def compose_structure_flow_rgba(
             p99 = float(np.percentile(np.abs(np.nan_to_num(f, nan=0.0)), 99.5)) if f.size else 1.0
             vmax = max(p99, 0.25)
         else:
-            vmax = max(float(flow_vmax), 1e-6)
+            vmax = max(float(flow_vmax), 1e-12)
         f_clean = np.clip(np.nan_to_num(f, nan=0.0), -vmax, vmax)
         f_mag = np.abs(f_clean) / vmax
         lut = diverging_doppler_lut(256).astype(np.float32)

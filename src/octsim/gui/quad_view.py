@@ -11,6 +11,7 @@ from PySide6.QtCore import Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QKeySequence, QShortcut
 
 from octsim.config.schema import SourceConfig
+from octsim.gui.display_ranges import DisplayRanges
 from octsim.gui.quad_state import (
     CSCAN_MODES,
     PHANTOM_SIGNAL_OPTIONS,
@@ -124,6 +125,7 @@ class QuadViewWidget(W.QWidget):
         self._source_cfg: SourceConfig = SourceConfig()
         self._preview_spec: SpectrumGrid | None = None
         self._view_mode: str = "phantom"  # "phantom" | "simulation"
+        self._display_ranges = {}
         self._saved_signals: dict[str, dict[str, str]] = {
             "phantom": {k: PHANTOM_SIGNAL_OPTIONS[0] for k in QUAD_KEYS},
             "simulation": {k: SIM_SIGNAL_OPTIONS[0] for k in QUAD_KEYS},
@@ -251,6 +253,10 @@ class QuadViewWidget(W.QWidget):
 
         sl.addWidget(self.sync_check)
         sl.addWidget(self.fit_view_btn)
+        self.ranges_btn = W.QPushButton("Display ranges…")
+        self.ranges_btn.setToolTip("Set color limits for B-scan, C-scan and 3D signals")
+        self.ranges_btn.clicked.connect(self._edit_ranges)
+        sl.addWidget(self.ranges_btn)
         sl.addWidget(self.roi_btn)
         sl.addWidget(self.roi_confirm_btn)
         sl.addWidget(self.roi_reset_btn)
@@ -1247,6 +1253,53 @@ class QuadViewWidget(W.QWidget):
         self._sync_ascan_ig_vb()
         QTimer.singleShot(0, self._sync_ascan_ig_vb)
 
+    def _range_key(self, signal):
+        if signal == "Doppler" and self._result is not None:
+            return (self._view_mode, signal, self._result.flow_method, self._result.flow_unit, self._result.flow_signed)
+        return (self._view_mode, signal)
+
+    def _levels(self, signal, default):
+        return self._display_ranges.get(self._range_key(signal), default)
+
+    def _edit_ranges(self):
+        if not self._has_active_data():
+            return
+        entries = []
+        if self._active_is_sim():
+            flow, signed, vmin, _ = self._effective_flow()
+            for signal in SIM_SIGNAL_OPTIONS:
+                if signal == "Intensity / Doppler Overlay":
+                    continue
+                _, _, levels, diverging, _ = extract_sim_volume(
+                    self._result, signal, flow, signed, vmin, self._flow_vmax()
+                )
+                label = signal
+                if signal == "Doppler":
+                    label = f"Flow · {self._result.flow_method or 'local PSM'} ({self._result.flow_unit or 'rad'})"
+                entries.append((self._range_key(signal), label, levels, diverging))
+        else:
+            for signal in PHANTOM_SIGNAL_OPTIONS:
+                if signal == "Tissue Labels":
+                    continue
+                _, _, levels, signed, _, _ = extract_phantom_volume(self._phantom, signal)
+                label = signal if signal == "Heterogeneity" else signal + " (mm/s)"
+                entries.append((self._range_key(signal), label, levels, signed))
+        dialog = DisplayRanges(self, entries, self._display_ranges)
+        if dialog.exec():
+            for key in dialog.controls:
+                self._display_ranges.pop(key, None)
+            self._display_ranges.update(dialog.values)
+            self._render_bscan()
+            self._render_cscan()
+            self._render_3d()
+        dialog.deleteLater()
+
+    def _overlay_ranges(self):
+        _, signed, vmin, _ = self._effective_flow()
+        vmax = self._flow_vmax()
+        flow = (-vmax, vmax) if signed else (float(vmin or 0.0), vmax)
+        return self._levels("Intensity (dB)", (-55.0, 0.0)), self._levels("Doppler", flow)
+
     def _render_bscan(self) -> None:
         if not self._has_active_data():
             return
@@ -1258,19 +1311,20 @@ class QuadViewWidget(W.QWidget):
             z, _, x = self._phantom_axes()
             iy_v = int(np.clip(self._iy, 0, vol.shape[1] - 1))
             self.img_bscan.setLookupTable(lut)
-            self.img_bscan.setImage(vol[:, iy_v, :], autoLevels=False, levels=levels)
+            self.img_bscan.setImage(vol[:, iy_v, :], autoLevels=False, levels=self._levels(sig, levels))
         elif sig == "Intensity / Doppler Overlay":
             r = self._result
             assert r is not None
             _, iy_o, _ = self._oct_indices_from_active()
             z, x = self._sim_z_axis(r), r.x_um
             fv_byx, signed, _, _ = self._effective_flow()
+            db_range, flow_range = self._overlay_ranges()
             rgba = compose_structure_flow_rgba(
                 r.structure_db[iy_o],
                 fv_byx[iy_o],
                 is_octa=(not signed),
-                db_range=(-55.0, 0.0),
-                flow_vmax=self._flow_vmax(),
+                db_range=db_range,
+                flow_range=flow_range,
             )
             self.img_bscan.setLookupTable(None)
             self.img_bscan.setImage(rgba, autoLevels=False, levels=(0, 255))
@@ -1282,7 +1336,7 @@ class QuadViewWidget(W.QWidget):
             _, iy_o, _ = self._oct_indices_from_active()
             z, x = self._sim_z_axis(r), r.x_um
             self.img_bscan.setLookupTable(lut)
-            self.img_bscan.setImage(vol[:, iy_o, :], autoLevels=False, levels=levels)
+            self.img_bscan.setImage(vol[:, iy_o, :], autoLevels=False, levels=self._levels(sig, levels))
 
         self.p_bscan.setLabel("bottom", "x", units="µm")
         self.p_bscan.setLabel("left", "Depth z", units="µm")
@@ -1305,7 +1359,7 @@ class QuadViewWidget(W.QWidget):
             z_ax, y, x = self._phantom_axes()
             enface = project_cscan(vol, z_ax, self._iz, mode, self._roi_z, signed=signed)
             self.img_cscan.setLookupTable(lut)
-            self.img_cscan.setImage(enface, autoLevels=False, levels=levels)
+            self.img_cscan.setImage(enface, autoLevels=False, levels=self._levels(sig, levels))
             x0, x1 = axis_span(x)
             y0, y1 = axis_span(y)
         elif sig == "Intensity / Doppler Overlay":
@@ -1318,8 +1372,9 @@ class QuadViewWidget(W.QWidget):
             z_ax, _, x = self._active_3d_axes()
             s_ef = project_cscan(s_vol, z_ax, self._iz, mode, self._roi_z, signed=False)
             f_ef = project_cscan(f_vol, z_ax, self._iz, mode, self._roi_z, signed=signed)
+            db_range, flow_range = self._overlay_ranges()
             rgba = compose_structure_flow_rgba(
-                s_ef, f_ef, is_octa=(not signed), db_range=(-55.0, 0.0), flow_vmax=self._flow_vmax()
+                s_ef, f_ef, is_octa=(not signed), db_range=db_range, flow_range=flow_range
             )
             self.img_cscan.setLookupTable(None)
             self.img_cscan.setImage(rgba, autoLevels=False, levels=(0, 255))
@@ -1334,7 +1389,7 @@ class QuadViewWidget(W.QWidget):
             z_ax, _, x = self._active_3d_axes()
             enface = project_cscan(vol, z_ax, self._iz, mode, self._roi_z, signed=signed)
             self.img_cscan.setLookupTable(lut)
-            self.img_cscan.setImage(enface, autoLevels=False, levels=levels)
+            self.img_cscan.setImage(enface, autoLevels=False, levels=self._levels(sig, levels))
             x0, x1 = axis_span(x)
             y0, y1 = self._sim_y_extent(r)
 
@@ -1359,7 +1414,7 @@ class QuadViewWidget(W.QWidget):
                 z_axis=z[iz0:iz1],
                 cmap=pv_cmap,
                 signed=signed,
-                levels=levels,
+                levels=self._levels(sig, levels),
                 is_labels=is_labels,
                 mode=self.vol3d_mode.currentIndex(),
                 slice_idx=(self._ix - ix0, self._iy - iy0, self._iz - iz0),
@@ -1382,7 +1437,7 @@ class QuadViewWidget(W.QWidget):
             s_vol = res.structure_db.transpose(1, 0, 2)
             f_vol = fv_byx.transpose(1, 0, 2)
             is_octa = not signed_f
-            f_levels = (float(vmin or 0.0), vmax) if is_octa else (-vmax, vmax)
+            db_range, f_levels = self._overlay_ranges()
             self.vol3d_widget.set_volume(
                 s_vol[iz0:iz1, iy0:iy1, ix0:ix1],
                 x_axis=xc,
@@ -1390,7 +1445,7 @@ class QuadViewWidget(W.QWidget):
                 z_axis=zc,
                 cmap="gray",
                 signed=False,
-                levels=(-55.0, 0.0),
+                levels=db_range,
                 flow_vol_zyx=f_vol[iz0:iz1, iy0:iy1, ix0:ix1],
                 flow_levels=f_levels,
                 is_octa=is_octa,
@@ -1406,7 +1461,7 @@ class QuadViewWidget(W.QWidget):
                 z_axis=zc,
                 cmap=pv_cmap,
                 signed=signed,
-                levels=levels,
+                levels=self._levels(sig, levels),
                 mode=self.vol3d_mode.currentIndex(),
                 slice_idx=(self._ix - ix0, self._iy - iy0, self._iz - iz0),
             )
