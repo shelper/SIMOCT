@@ -727,7 +727,7 @@ class QuadViewWidget(W.QWidget):
         assert ph is not None
         nz, ny, nx = ph.shape
         dz, dy, dx = ph.voxel_size_um
-        z = (np.arange(nz, dtype=np.float64) + 0.5) * dz
+        z = ph.z_origin_um + (np.arange(nz, dtype=np.float64) + 0.5) * dz
         y = ph.y_min_um + (np.arange(ny, dtype=np.float64) + 0.5) * dy
         x = ph.x_min_um + (np.arange(nx, dtype=np.float64) + 0.5) * dx
         return z, y, x

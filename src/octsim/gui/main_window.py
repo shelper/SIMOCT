@@ -475,6 +475,9 @@ class MainWindow(W.QMainWindow):
                 f"Done: {result.complex_oct.shape[0]} B-scan(s) in {result.elapsed_s:.2f} s"
             )
 
+        if result.ms_warning:
+            self.status_label.setText(f"{self.status_label.text()} · {result.ms_warning}")
+
     def _on_cancelled(self) -> None:
         self._pending_sim_fp = None
         self._set_busy(False)

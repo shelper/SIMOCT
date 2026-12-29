@@ -67,7 +67,7 @@ class ParamsPanel(W.QWidget):
         self.lam0 = make_double_spin(1310, 400, 3000, 10, 1, " nm")
         self.bw = make_double_spin(100, 5, 500, 5, 1, " nm")
         self.spec_shape = make_combo(["gaussian", "super_gaussian", "lorentzian"])
-        self.n_k = make_int_spin(512, 64, 4096, 64)
+        self.n_k = make_int_spin(512, 64, 16384, 64)
         self.domain = make_combo(["k_linear", "lambda_linear"])
         self.rolloff = make_double_spin(6.0, 0.0, 100.0, 0.1, 6, " dB/mm")
         self.beta2 = make_double_spin(0.0, -5000.0, 5000.0, 50.0, 0, " fs²")
@@ -112,6 +112,13 @@ class ParamsPanel(W.QWidget):
         self.waist = make_double_spin(10.0, 1.0, 100.0, 0.5, 1, " µm")
         self.z_focus = make_double_spin(320.0, 0.0, 2000.0, 10.0, 0, " µm")
         self.scan_rate = make_double_spin(40.0, 1.0, 500.0, 5.0, 1, " kHz")
+        self.exposure_us = make_double_spin(0, 0, 1000, 0.5, 6, " µs")
+        self.exposure_us.setToolTip("Zero selects instantaneous acquisition or configured swept sample times.")
+        self.exposure_samples = make_int_spin(5, 1, 128, 1)
+        self.beam_motion = make_combo(["stepped", "continuous"])
+        self.flyback_duty = make_double_spin(0.8, 0.050001, 1, 0.05, 6)
+        self.sweep_nodes = make_int_spin(8, 2, 16384, 1)
+        self.sweep_nodes.setToolTip("Used with source.sample_offsets_s. Set to Nk for exact sample times.")
         self.oversampling = make_double_spin(4.0, 0.5, 40.0, 0.5, 1, "×")
         self.fov_x = make_double_spin(900.0, 50.0, 5000.0, 50.0, 0, " µm")
         self.n_alines = make_int_spin(256, 8, 8192, 32)
@@ -128,6 +135,11 @@ class ParamsPanel(W.QWidget):
         o_form.addRow("Beam waist w₀:", self.waist)
         o_form.addRow("Focal depth:", self.z_focus)
         o_form.addRow("Scan rate fA:", self.scan_rate)
+        o_form.addRow("Beam motion", self.beam_motion)
+        o_form.addRow("Exposure", self.exposure_us)
+        o_form.addRow("Exposure samples", self.exposure_samples)
+        o_form.addRow("Sweep nodes", self.sweep_nodes)
+        o_form.addRow("Scan duty cycle", self.flyback_duty)
         o_form.addRow("Oversampling:", self.oversampling)
         o_form.addRow("FOV x:", self.fov_x)
         o_form.addRow("A-lines Nx:", self.n_alines)
@@ -177,10 +189,16 @@ class ParamsPanel(W.QWidget):
         self.het_level = make_double_spin(0.30, 0.0, 1.0, 0.05, 2)
         self.het_corr = make_double_spin(25.0, 2.0, 200.0, 5.0, 1, " µm")
         self.surf_rough = make_double_spin(4.0, 0.0, 50.0, 0.5, 1, " µm")
+        self.interface_rms = make_double_spin(0.0, 0.0, 1e6, 0.01, 6, " µm")
+        self.interface_rms.setToolTip(
+            "RMS height variation within the optical spot. Reduces coherent Fresnel returns at tissue "
+            "and vessel boundaries. Use 0 for smooth reflectors."
+        )
         self.ri_std = make_double_spin(0.004, 0.0, 0.05, 0.001, 4)
         h_form.addRow("Heterogeneity η:", self.het_level)
         h_form.addRow("Corr. length:", self.het_corr)
-        h_form.addRow("Surface rough.:", self.surf_rough)
+        h_form.addRow("Layer undulation", self.surf_rough)
+        h_form.addRow("Interface RMS", self.interface_rms)
         h_form.addRow("RI fluct. std:", self.ri_std)
         lay.addWidget(h_box)
         lay.addStretch(1)
@@ -242,7 +260,7 @@ class ParamsPanel(W.QWidget):
 
         e_box, e_form = make_section("External 3D Model (.swc / .json / volume)")
         self.ext_en = W.QCheckBox("Load external 3D model")
-        self.ext_kind = make_combo(["centerline_swc", "centerline_json", "labeled_volume"])
+        self.ext_kind = make_combo(["centerline_swc", "centerline_json", "labeled_volume", "manifest"])
         self.ext_path = W.QLineEdit()
         btn_pick = W.QPushButton("Browse…")
         btn_pick.clicked.connect(self._browse_external)
@@ -278,6 +296,16 @@ class ParamsPanel(W.QWidget):
     def _build_motion_tab(self) -> None:
         w = W.QWidget()
         lay = W.QVBoxLayout(w)
+        track, form = make_section("Rigid sample trajectory")
+        self.pose_csv = W.QLineEdit()
+        self.pose_csv.setPlaceholderText("Optional CSV overrides motion artifacts")
+        choose = W.QPushButton("Browse…")
+        choose.clicked.connect(self._browse_pose)
+        form.addRow(self.pose_csv, choose)
+        self.pivot = [make_double_spin(0, -1e9, 1e9, 1, 6, " µm") for _ in range(3)]
+        for axis, spin in zip("XYZ", self.pivot, strict=True):
+            form.addRow(f"Pivot {axis}", spin)
+        lay.addWidget(track)
         m_box, m_form = make_section("Bulk Tissue Motion Artifacts")
         self.mot_en = W.QCheckBox("Enable motion artifacts")
         self.mot_resp_amp = make_double_spin(1.0, 0.0, 50.0, 0.5, 2, " µm")
@@ -312,7 +340,15 @@ class ParamsPanel(W.QWidget):
         self.n_photons = make_int_spin(400, 16, 20000, 50)
         self.max_order = make_int_spin(6, 1, 24, 1)
         self.n_anchors = make_int_spin(1, 1, 17, 2)
-        self.fresnel = W.QCheckBox("Include Fresnel interfaces")
+        self.fresnel = W.QCheckBox("Coherent Fresnel reflections")
+        self.fresnel.setToolTip(
+            "Treat label changes as optically sharp interfaces at normal incidence. "
+            "Leave off for tissue labels that represent bulk properties only."
+        )
+        self.fresnel.toggled.connect(self.interface_rms.setEnabled)
+        self.interface_rms.setEnabled(False)
+        self.dynamic_ms = W.QCheckBox("Moving MS collisions (short lags)")
+        self.dynamic_ms.setToolTip("First-order phase model. Large particle displacements can invalidate the path approximation.")
         self.sep_ss_ms = W.QCheckBox("Separate SS / MS signals")
         self.seed = make_int_spin(42, 0, 999999, 1)
         e_form.addRow("Photons / A-line:", self.n_photons)
@@ -320,6 +356,7 @@ class ParamsPanel(W.QWidget):
         e_form.addRow("Spectral anchors:", self.n_anchors)
         e_form.addRow(self.fresnel)
         e_form.addRow(self.sep_ss_ms)
+        e_form.addRow(self.dynamic_ms)
         e_form.addRow("Random seed:", self.seed)
         self.field_gains = {}
         for component, label in (("ss", "SS"), ("ms", "MS"), ("interface", "Interface")):
@@ -533,11 +570,12 @@ class ParamsPanel(W.QWidget):
     def _wire_sim_dirty_signals(self) -> None:
         spin_widgets = (
             *self.detector_controls.values(), *self.field_gains.values(),
+            self.exposure_us, self.exposure_samples, self.sweep_nodes, self.flyback_duty, *self.pivot,
             self.lam0, self.bw, self.n_k, self.rolloff, self.beta2, self.snr_db,
             self.waist, self.z_focus, self.scan_rate, self.oversampling, self.fov_x,
             self.n_alines, self.n_repeats, self.inter_dt, self.n_y,
             self.nz, self.ny, self.nx, self.dz, self.dy, self.dx,
-            self.het_level, self.het_corr, self.surf_rough, self.ri_std,
+            self.het_level, self.het_corr, self.surf_rough, self.interface_rms, self.ri_std,
             self.blood_mus, self.blood_mua, self.blood_diff, self.blood_rho,
             self.stoch_n, self.stoch_rmean, self.stoch_doppler, self.stoch_kappa, self.stoch_vmean,
             self.tree_r, self.tree_v, self.tree_depth, self.tree_ang, self.tree_tort,
@@ -549,7 +587,7 @@ class ParamsPanel(W.QWidget):
             sp.valueChanged.connect(self._emit_sim_params_changed)
 
         combo_widgets = (
-            self.spec_shape, self.domain, self.scan_mode, self.detector_mode,
+            self.beam_motion, self.spec_shape, self.domain, self.scan_mode, self.detector_mode,
             self.stoch_loc, self.stoch_rdist, self.stoch_odist, self.stoch_vdist,
             self.ext_kind,
         )
@@ -558,11 +596,12 @@ class ParamsPanel(W.QWidget):
 
         check_widgets = (
             self.balanced, self.stoch_en, self.tree_en, self.ext_en,
-            self.mot_en, self.fresnel, self.sep_ss_ms,
+            self.dynamic_ms, self.mot_en, self.fresnel, self.sep_ss_ms,
         )
         for chk in check_widgets:
             chk.toggled.connect(self._emit_sim_params_changed)
 
+        self.pose_csv.textChanged.connect(self._emit_sim_params_changed)
         self.ext_path.textChanged.connect(self._emit_sim_params_changed)
         self.ext_vel_path.textChanged.connect(self._emit_sim_params_changed)
         self.vessel_table.itemChanged.connect(self._emit_sim_params_changed)
@@ -570,6 +609,11 @@ class ParamsPanel(W.QWidget):
     def _emit_recon_changed(self) -> None:
         if not self._loading:
             self.recon_changed.emit()
+
+    def _browse_pose(self) -> None:
+        path, _ = W.QFileDialog.getOpenFileName(self, "Select sample trajectory", "", "Pose tables (*.csv)")
+        if path:
+            self.pose_csv.setText(path)
 
     def _browse_external(self) -> None:
         path, _ = W.QFileDialog.getOpenFileName(
@@ -585,7 +629,7 @@ class ParamsPanel(W.QWidget):
             if low.endswith(".swc"):
                 self.ext_kind.setCurrentText("centerline_swc")
             elif low.endswith(".json"):
-                self.ext_kind.setCurrentText("centerline_json")
+                self.ext_kind.setCurrentText("manifest" if low.endswith(".phantom.json") else "centerline_json")
             else:
                 self.ext_kind.setCurrentText("labeled_volume")
 
@@ -646,6 +690,7 @@ class ParamsPanel(W.QWidget):
             self.het_level.setValue(cfg.tissue.heterogeneity_level)
             self.het_corr.setValue(cfg.tissue.heterogeneity_corr_um)
             self.surf_rough.setValue(cfg.tissue.surface_roughness_um)
+            self.interface_rms.setValue(cfg.tissue.interface_rms_um)
             self.ri_std.setValue(cfg.tissue.ri_fluctuation_std)
 
             self.blood_mus.setValue(
@@ -687,6 +732,15 @@ class ParamsPanel(W.QWidget):
                     self.vessel_table.setItem(r, c, W.QTableWidgetItem(f"{val:.1f}"))
 
             m = cfg.motion
+            self.pose_csv.setText(m.pose_csv)
+            for spin, value in zip(self.pivot, m.pivot_um, strict=True):
+                spin.setValue(value)
+            self.dynamic_ms.setChecked(cfg.engine.dynamic_ms)
+            self.exposure_us.setValue(cfg.optics.exposure_s * 1e6)
+            self.exposure_samples.setValue(cfg.optics.exposure_samples)
+            self.beam_motion.setCurrentText(cfg.optics.beam_motion)
+            self.flyback_duty.setValue(cfg.optics.flyback_duty_cycle)
+            self.sweep_nodes.setValue(cfg.source.sweep_nodes)
             self.mot_en.setChecked(m.enabled)
             self.mot_resp_amp.setValue(m.axial_resp_amp_um)
             self.mot_resp_hz.setValue(m.axial_resp_hz)
@@ -765,6 +819,7 @@ class ParamsPanel(W.QWidget):
         cfg.tissue.heterogeneity_level = self.het_level.value()
         cfg.tissue.heterogeneity_corr_um = self.het_corr.value()
         cfg.tissue.surface_roughness_um = self.surf_rough.value()
+        cfg.tissue.interface_rms_um = self.interface_rms.value()
         cfg.tissue.ri_fluctuation_std = self.ri_std.value()
 
         cfg.flow.blood_mu_s_override_mm_inv = self.blood_mus.value()
@@ -797,6 +852,16 @@ class ParamsPanel(W.QWidget):
 
         cfg.flow.explicit_vessels = self._parse_explicit_vessels()
 
+        cfg.source.sweep_nodes = self.sweep_nodes.value()
+        cfg.optics.exposure_s = self.exposure_us.value() / 1e6
+        cfg.optics.exposure_samples = self.exposure_samples.value()
+        cfg.optics.beam_motion = self.beam_motion.currentText()
+        cfg.optics.flyback_duty_cycle = self.flyback_duty.value()
+        cfg.motion.pose_csv = self.pose_csv.text().strip()
+        if cfg.motion.pose_csv:
+            cfg.motion.pose_table = None
+        cfg.motion.pivot_um = tuple(spin.value() for spin in self.pivot)
+        cfg.engine.dynamic_ms = self.dynamic_ms.isChecked()
         cfg.motion.enabled = self.mot_en.isChecked()
         cfg.motion.axial_resp_amp_um = self.mot_resp_amp.value()
         cfg.motion.axial_resp_hz = self.mot_resp_hz.value()

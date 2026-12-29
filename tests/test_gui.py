@@ -819,3 +819,61 @@ def test_detector_mode_and_fine_grid_round_trip():
     finally:
         panel.close()
         app.processEvents()
+
+
+def test_forward_controls_round_trip():
+    from octsim.gui.panels.params_panel import ParamsPanel
+
+    app = W.QApplication.instance() or W.QApplication([])
+    cfg = get_preset("bm_scan_octa")
+    cfg.motion.pivot_um = (3., -1., 20.)
+    cfg.motion.pose_csv = "root.csv"
+    cfg.optics.exposure_s = 3.5e-6
+    cfg.optics.exposure_samples = 7
+    cfg.optics.beam_motion = "continuous"
+    cfg.flow.external.kind = "manifest"
+    panel = ParamsPanel(cfg)
+    try:
+        assert panel.interface_rms.value() == cfg.tissue.interface_rms_um
+        assert not panel.interface_rms.isEnabled()
+        panel.fresnel.setChecked(True)
+        assert panel.interface_rms.isEnabled()
+        panel.interface_rms.setValue(0.13)
+        panel.dynamic_ms.setChecked(False)
+        panel.sweep_nodes.setValue(12)
+        result = panel.build_config()
+        assert result.tissue.interface_rms_um == 0.13
+        assert not result.engine.dynamic_ms and result.source.sweep_nodes == 12
+        assert result.motion.pivot_um == cfg.motion.pivot_um
+        assert result.motion.pose_csv == cfg.motion.pose_csv
+        assert result.optics.beam_motion == "continuous"
+        assert result.optics.exposure_s == cfg.optics.exposure_s
+        assert result.optics.exposure_samples == 7
+        assert result.flow.external.kind == "manifest"
+    finally:
+        panel.close()
+        app.processEvents()
+
+
+def test_phantom_preview_uses_manifest_depth_origin():
+    from types import SimpleNamespace
+
+    from octsim.gui.quad_state import compute_preview_interferogram, sim_physical_z_um
+    from octsim.gui.quad_view import QuadViewWidget
+    from octsim.optics.spectrum import build_spectrum_grid
+    from octsim.phantom import build_phantom
+
+    cfg = get_preset("bm_scan_octa")
+    cfg.tissue.grid_shape = (20, 16, 16)
+    ph = build_phantom(cfg)
+    spec = build_spectrum_grid(cfg.source)
+    _, before = compute_preview_interferogram(ph, spec, 8, 8)
+    ph.z_origin_um = 25.
+    _, after = compute_preview_interferogram(ph, spec, 8, 8)
+    assert not np.array_equal(after, before)
+    z, _, _ = QuadViewWidget._phantom_axes(SimpleNamespace(_phantom=ph))
+    assert z[0] == 25. + ph.voxel_size_um[0] / 2
+    assert z[-1] == ph.z_max_um - ph.voxel_size_um[0] / 2
+    exterior = ph.materials.n_medium[0] * 25.
+    result = SimpleNamespace(z_opl_um=np.array([0., exterior/2, exterior]))
+    np.testing.assert_allclose(sim_physical_z_um(result, ph), [0., 12.5, 25.])

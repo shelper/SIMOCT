@@ -59,6 +59,13 @@ def effective_tissue_index(result: SimulationResult, phantom: PhantomPreview | N
 def sim_physical_z_um(result: SimulationResult, phantom: PhantomPreview | None = None) -> np.ndarray:
     """Convert simulated OCT optical-path depth axis ``z_opl_um`` to physical depth (µm)."""
     n_eff = effective_tissue_index(result, phantom)
+    if phantom is not None and phantom.z_origin_um:
+        exterior = phantom.z_origin_um * phantom.materials.n_medium[0]
+        return np.where(
+            result.z_opl_um < exterior,
+            result.z_opl_um / phantom.materials.n_medium[0],
+            phantom.z_origin_um + (result.z_opl_um - exterior) / n_eff,
+        )
     return result.z_opl_um / n_eff
 
 
@@ -124,7 +131,7 @@ def compute_preview_interferogram(
     mu_s = np.maximum(phantom.materials.mu_s_um_inv[lbl], 0.0)
     mu_t = mu_s + np.maximum(phantom.materials.mu_a_um_inv[lbl], 0.0)
     dz = float(phantom.voxel_size_um[0])
-    opl = np.cumsum(n_col) * dz
+    opl = phantom.z_origin_um * phantom.materials.n_medium[0] + np.cumsum(n_col) * dz
     att = np.exp(-np.cumsum(mu_t) * dz)
     dn = np.diff(n_col, prepend=n_col[0]) / np.maximum(2.0 * n_col, 1.0)
     phase = 1.7 * np.arange(len(lbl), dtype=np.float64) + 0.9 * ix + 1.3 * iy
