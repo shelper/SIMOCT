@@ -19,6 +19,7 @@ def test_mirror_depth_and_axial_resolution():
     cfg.optics.n_alines = 16
     cfg.optics.surface_z_um = 150.0
     cfg.tissue.surface_roughness_um = 0.0
+    cfg.tissue.interface_rms_um = 0.0  # Smooth mirror standard.
     cfg.tissue.layers[0].number_density_um3 = 0.0
     cfg.tissue.layers[1].number_density_um3 = 0.0
     cfg.flow.explicit_vessels = []
@@ -51,6 +52,9 @@ def test_tilted_vessel_exact_doppler_phase_and_reversal():
     cfg.engine.include_fresnel_interfaces = False
     cfg.source.snr_db = 120.0
     cfg.optics.n_alines = 256
+    # Isolate deterministic phase reversal. Intra-B-scan diffusion is
+    # stochastic and its short-lag variance is tested independently.
+    cfg.flow.diffusion_um2_s = 0.0
 
     res_fwd, _ = run_simulation(cfg)
     gt = res_fwd.ground_truth_for_bscan(0)
@@ -96,25 +100,27 @@ def test_transverse_vessel_zero_mean_phase_and_decorrelation():
             peak_velocity_mm_s=0.0,
         )
     ]
-    res_zero, _ = run_simulation(cfg)
-    gt = res_zero.ground_truth_for_bscan(0)
-    m = gt["vessel_mask"][:, :-1]
-    c0 = res_zero.complex_oct[0]
-    r_zero = abs(np.sum(np.conj(c0[:, :-1][m]) * c0[:, 1:][m])) / max(
-        float(np.sum(0.5 * (np.abs(c0[:, :-1][m]) ** 2 + np.abs(c0[:, 1:][m]) ** 2))), 1e-12
-    )
-    assert abs(float(np.angle(np.sum(np.conj(c0[:, :-1][m]) * c0[:, 1:][m])))) < 0.15
+    # Adjacent A-lines sample different speckle. Zero Doppler phase is
+    # an ensemble prediction, so compare paired, independent phantoms.
+    cfg.recon.provider = "none"
 
-    # Fast pure-transverse flow should decorrelate faster than zero flow (lower |R1|/P1)
-    cfg.flow.explicit_vessels[0].peak_velocity_mm_s = 120.0
-    res_fast, _ = run_simulation(cfg)
-    cf = res_fast.complex_oct[0]
-    prod_f = np.conj(cf[:, :-1][m]) * cf[:, 1:][m]
-    r_fast = abs(np.sum(prod_f)) / max(
-        float(np.sum(0.5 * (np.abs(cf[:, :-1][m]) ** 2 + np.abs(cf[:, 1:][m]) ** 2))), 1e-12
-    )
-    assert abs(float(np.angle(np.sum(prod_f)))) < 0.20
-    assert r_fast < r_zero
+    def lag_one(speed, seed):
+        cfg.engine.seed = seed
+        cfg.flow.explicit_vessels[0].peak_velocity_mm_s = speed
+        result, _ = run_simulation(cfg)
+        mask = result.gt_vessel_mask[0, :, :-1]
+        left = result.complex_oct[0, :, :-1][mask]
+        right = result.complex_oct[0, :, 1:][mask]
+        energy = 0.5 * (np.vdot(left,left).real + np.vdot(right,right).real)
+        assert energy > 0
+        return np.vdot(left,right) / energy
+
+    seeds = range(42, 50)
+    zero = np.mean([lag_one(0., seed) for seed in seeds])
+    fast = np.mean([lag_one(120., seed) for seed in seeds])
+    assert abs(np.angle(zero)) < 0.15
+    assert abs(np.angle(fast)) < 0.20
+    assert abs(fast) < abs(zero)
 
 
 def test_multiple_scattering_nonzero_and_below_ss():
@@ -178,6 +184,7 @@ def test_lambda_linear_resampling_and_dispersion_compensation():
     cfg.optics.n_alines = 16
     cfg.optics.surface_z_um = 150.0
     cfg.tissue.surface_roughness_um = 0.0
+    cfg.tissue.interface_rms_um = 0.0  # Smooth mirror standard.
     cfg.tissue.layers[0].number_density_um3 = 0.0
     cfg.tissue.layers[1].number_density_um3 = 0.0
     cfg.flow.explicit_vessels = []

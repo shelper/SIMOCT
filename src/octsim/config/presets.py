@@ -17,6 +17,10 @@ from octsim.config.schema import (
     VascularTreeConfig,
 )
 
+# These phantoms specify regional bulk indices, without optically resolved
+# reflecting surfaces. Preserve volume scattering and optical delay. Reserve
+# coherent Fresnel returns for an explicitly modeled interface.
+
 
 def preset_doppler_tilted_vessels() -> SimulationConfig:
     """Realistic 3D Doppler C-scan with tilted laminar vessels."""
@@ -114,10 +118,10 @@ def preset_doppler_tilted_vessels() -> SimulationConfig:
             ],
         ),
         engine=EngineConfig(
+            include_fresnel_interfaces=False,
             n_photons_per_aline=128,
             max_scattering_order=4,
             n_anchor_wavelengths=1,
-            include_fresnel_interfaces=True,
             separate_ss_ms=True,
             seed=42,
         ),
@@ -193,6 +197,7 @@ def preset_stochastic_microvasculature() -> SimulationConfig:
             ),
         ),
         engine=EngineConfig(
+            include_fresnel_interfaces=False,
             n_photons_per_aline=128,
             max_scattering_order=4,
             seed=123,
@@ -263,6 +268,7 @@ def preset_vascular_tree_3d_cscan() -> SimulationConfig:
             phase_jitter_std_rad=0.04,
         ),
         engine=EngineConfig(
+            include_fresnel_interfaces=False,
             n_photons_per_aline=200,
             max_scattering_order=4,
             seed=7,
@@ -331,6 +337,7 @@ def preset_bm_scan_octa() -> SimulationConfig:
             ],
         ),
         engine=EngineConfig(
+            include_fresnel_interfaces=False,
             n_photons_per_aline=300,
             max_scattering_order=6,
             separate_ss_ms=True,
@@ -445,6 +452,7 @@ def preset_retinal_840nm() -> SimulationConfig:
             ],
         ),
         engine=EngineConfig(
+            include_fresnel_interfaces=False,
             n_photons_per_aline=128,
             max_scattering_order=4,
             seed=840,

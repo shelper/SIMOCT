@@ -17,6 +17,7 @@ Internal physics kernels convert strictly to: um, s, rad, rad/um, um/s, 1/um.
 from __future__ import annotations
 
 import math
+from itertools import pairwise
 from pathlib import Path
 from typing import Any, Literal
 
@@ -30,7 +31,7 @@ LocationDist = Literal["uniform", "poisson_disk", "layered_depth"]
 RadiusDist = Literal["fixed", "uniform", "lognormal", "gamma"]
 OrientationDist = Literal["fixed", "uniform_range", "von_mises_fisher", "isotropic_3d"]
 VelocityDist = Literal["fixed", "uniform", "lognormal", "murray_coupled"]
-ExternalModelKind = Literal["centerline_swc", "centerline_json", "labeled_volume"]
+ExternalModelKind = Literal["centerline_swc", "centerline_json", "labeled_volume", "manifest"]
 WindowType = Literal["hann", "hamming", "blackman", "boxcar"]
 FlowMethod = str
 MotionCorrMode = Literal["raw", "off", "common", "guard"]
@@ -58,6 +59,9 @@ class SourceConfig(BaseModel):
     super_gaussian_order: float = Field(2.0, gt=0.5, le=10.0)
     n_k: int = Field(1024, ge=64, le=16384)
     sampling_domain: SamplingDomain = "k_linear"
+    measured_k_rad_um: list[float] | None = None
+    sample_offsets_s: list[float] | None = None  # time from line start, in acquisition order
+    sweep_nodes: int = Field(8, ge=2, le=16384)
     rolloff_db_per_mm: float = Field(6.0, ge=0.0, le=100.0)
     dispersion_beta2_fs2: float = 0.0
     dispersion_beta3_fs3: float = 0.0
@@ -84,13 +88,27 @@ class SourceConfig(BaseModel):
     def bandwidth_fwhm_um(self) -> float:
         return self.bandwidth_fwhm_nm * 1e-3
 
+    def measured_k(self) -> list[float] | None:
+        if self.measured_k_rad_um is None:
+            return None
+        axis = self.measured_k_rad_um
+        if len(axis) != self.n_k or not all(math.isfinite(k) and k > 0 for k in axis):
+            raise ValueError("measured_k_rad_um must contain n_k positive, finite samples")
+        if not (all(a < b for a, b in pairwise(axis)) or all(a > b for a, b in pairwise(axis))):
+            raise ValueError("Measured wavenumbers must be strictly monotone in acquisition order")
+        return axis
+
     @property
     def lambda_min_um(self) -> float:
+        if (axis := self.measured_k()) is not None:
+            return 2 * math.pi / max(axis)
         half_span = 0.5 * self.bandwidth_fwhm_um * self.bandwidth_span_factor
         return max(0.2, self.center_wavelength_um - half_span)
 
     @property
     def lambda_max_um(self) -> float:
+        if (axis := self.measured_k()) is not None:
+            return 2 * math.pi / min(axis)
         half_span = 0.5 * self.bandwidth_fwhm_um * self.bandwidth_span_factor
         return self.center_wavelength_um + half_span
 
@@ -134,6 +152,9 @@ class OpticsScanConfig(BaseModel):
     focal_depth_um: float = Field(350.0, ge=0.0)
     surface_z_um: float = Field(50.0, ge=0.0)
     scan_rate_hz: float = Field(50_000.0, gt=10.0)
+    exposure_s: float = Field(0.0, ge=0.0)
+    exposure_samples: int = Field(5, ge=1, le=128)
+    beam_motion: Literal["stepped", "continuous"] = "stepped"
     oversampling_ratio: float = Field(4.0, gt=0.1, le=100.0)
     fov_x_um: float = Field(1000.0, gt=1.0)
     n_alines: int | None = Field(None, ge=1, le=16384)
@@ -243,6 +264,9 @@ class TissueConfig(BaseModel):
     heterogeneity_level: float = Field(0.25, ge=0.0, le=1.0)
     heterogeneity_corr_um: float = Field(25.0, ge=2.0, le=500.0)
     surface_roughness_um: float = Field(4.0, ge=0.0, le=100.0)
+    # Unresolved Gaussian height variation within an optical spot, distinct
+    # from the spatially resolved layer undulations above. Zero is smooth.
+    interface_rms_um: float = Field(0.0, ge=0.0, allow_inf_nan=False)
     ri_fluctuation_std: float = Field(0.004, ge=0.0, le=0.1)
 
 
@@ -342,6 +366,9 @@ class MotionArtifactConfig(BaseModel):
     """Bulk tissue motion and phase jitter across the scan timeline."""
 
     enabled: bool = False
+    pivot_um: tuple[float, float, float] = (0., 0., 0.)
+    pose_csv: str = ""
+    pose_table: list[tuple[float, float, float, float, float, float, float, float]] | None = None
     axial_resp_amp_um: float = Field(0.0, ge=0.0)
     axial_resp_hz: float = Field(0.25, gt=0.0)
     axial_cardiac_amp_um: float = Field(0.0, ge=0.0)
@@ -366,6 +393,7 @@ class EngineConfig(BaseModel):
     interface_field_gain: float = Field(1.0, ge=0.0, allow_inf_nan=False)
     ss_field_gain: float = Field(1.0, ge=0.0, allow_inf_nan=False)
     ms_field_gain: float = Field(1.0, ge=0.0, allow_inf_nan=False)
+    dynamic_ms: bool = True
     separate_ss_ms: bool = False
     seed: int = 42
     n_threads: int = Field(0, ge=0, le=256)

@@ -146,7 +146,7 @@ engine:
   n_photons_per_aline: 128
   max_scattering_order: 4
   n_anchor_wavelengths: 1
-  include_fresnel_interfaces: true
+  include_fresnel_interfaces: false
   separate_ss_ms: false
   seed: 123
   n_threads: 0

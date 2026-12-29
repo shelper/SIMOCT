@@ -19,9 +19,11 @@ from numba import njit, prange
 
 from octsim.config.schema import SimulationConfig
 from octsim.engines.detector import apply_detector_model
+from octsim.engines.geometry import box_interval, motion_opl, point_path, ray_profile
 from octsim.engines.spatial_hash import CSRParticleHash, build_csr_hash
 from octsim.engines.transport import ESCAPED, TRUNCATED, collection_probability, trace_leg
 from octsim.motion.artifacts import MotionTrajectory, generate_motion_trajectory
+from octsim.motion.pose import PoseFunction, beam_frames
 from octsim.optics.beam import (
     beam_waist_at_z,
     confocal_coupling_weight,
@@ -31,7 +33,9 @@ from octsim.optics.beam import (
 )
 from octsim.optics.mie import tt_sample_cos_theta
 from octsim.optics.spectrum import SpectrumGrid, build_spectrum_grid
-from octsim.phantom.scene import Phantom3D, advance_dynamic_particles, build_phantom
+from octsim.phantom.dynamics import ParticleHistory
+from octsim.phantom.scene import Phantom3D, build_phantom
+from octsim.phantom.tissue import BLOOD_LABEL
 
 ProgressCallback = Callable[[float, str], None]
 
@@ -42,13 +46,15 @@ _JIT_WARMED = False
 class EngineOutput:
     """Raw simulated spectral data for one or more B-scans."""
 
-    e_sample: np.ndarray        # complex64 (N_bscan, N_k, N_x)
-    interferogram: np.ndarray   # float32   (N_bscan, N_k, N_x)
-    e_ss: np.ndarray | None     # complex64 (N_bscan, N_k, N_x) if separate_ss_ms
-    e_ms: np.ndarray | None     # complex64 (N_bscan, N_k, N_x) if separate_ss_ms
+    e_sample: np.ndarray  # complex64 (N_bscan, N_k, N_x)
+    interferogram: np.ndarray  # float32   (N_bscan, N_k, N_x)
+    e_ss: np.ndarray | None  # complex64 (N_bscan, N_k, N_x) if separate_ss_ms
+    e_ms: np.ndarray | None  # complex64 (N_bscan, N_k, N_x) if separate_ss_ms
     spectrum: SpectrumGrid
     trajectory: MotionTrajectory
     elapsed_s: float
+    ms_max_displacement_um: float = 0.0
+    ms_warning: str = ""
 
 
 @njit(cache=True)
@@ -76,11 +82,26 @@ def _accumulate_phasor(
     dk: float,
     is_k_linear: bool,
     rolloff_factor: float,
+    half_opl_span: float = 0.0,
+    rms_opl: float = 0.0,
 ) -> None:
     """Accumulate amp * exp(-1j * (k * opl + phi_g)) exactly across all wavenumbers."""
     n_k = k_axis.shape[0]
     w_amp = amp * rolloff_factor
     if w_amp == 0.0:
+        return
+    if half_opl_span != 0.0 or rms_opl != 0.0:
+        for m in range(n_k):
+            factor = w_amp
+            if half_opl_span != 0.0:
+                arg = k_axis[m] * half_opl_span
+                factor *= math.sin(arg) / arg
+            if rms_opl != 0.0:
+                # E[exp(-i k delta_OPL)] for unresolved Gaussian height variations.
+                factor *= math.exp(-0.5 * (k_axis[m] * rms_opl) ** 2)
+            phase = k_axis[m] * opl + phi_g
+            out_re[m] += factor * math.cos(phase)
+            out_im[m] -= factor * math.sin(phase)
         return
     if is_k_linear:
         p0 = k_axis[0] * opl + phi_g
@@ -115,9 +136,7 @@ def _rolloff_scalar(opl_half: float, rolloff_db_per_mm: float) -> float:
     return 10.0 ** (-rolloff_db_per_mm * (abs(opl_half) * 1e-3) / 20.0)
 
 
-def _return_path_attenuation(
-    x0, y0, z0, ux, uy, uz, dist_max, labels, n_med, dn, mu_a, mu_s, dz, dy, dx, x_min, y_min
-):
+def _return_path_attenuation(x0, y0, z0, ux, uy, uz, dist_max, labels, n_med, dn, mu_a, mu_s, dz, dy, dx, x_min, y_min):
     """Evaluate a single detector connection outside the parallel kernel."""
     _, opl, att, status = trace_leg(
         x0, y0, z0, ux, uy, uz, dist_max, math.inf, labels, n_med, dn, mu_a, mu_s, dz, dy, dx, x_min, y_min
@@ -161,16 +180,79 @@ def _ss_beam_weight(d2, z, focus, waist, rayleigh):
     return (waist / w) ** 2 * math.exp(-2.0 * d2 / (w * w))
 
 
+@njit(cache=True)
+def _score_particle(
+    pt,
+    scale,
+    half_span,
+    origin,
+    axis,
+    aligned,
+    fixed_envelope,
+    iz,
+    iy,
+    ix,
+    lbl,
+    opl_top,
+    att_top,
+    labels,
+    n_med,
+    dn,
+    mu_a,
+    mu_s,
+    dz,
+    dy,
+    dx,
+    xmin,
+    ymin,
+    focus,
+    waist,
+    zr,
+    re,
+    im,
+    k,
+    k0,
+    dk,
+    linear,
+    rolloff,
+):
+    x, y, z = pt[0], pt[1], pt[2]
+    rx, ry, rz = x - origin[0], y - origin[1], z - origin[2]
+    if aligned:
+        depth = z if fixed_envelope else rz
+        d2 = rx * rx + ry * ry
+    else:
+        depth = rx * axis[0] + ry * axis[1] + rz * axis[2]
+        d2 = max(0.0, rx * rx + ry * ry + rz * rz - depth * depth)
+    weight = _ss_beam_weight(d2, depth, focus, waist, zr)
+    if weight == 0.0 or scale == 0.0:
+        return
+    if aligned:
+        partial = z - iz * dz
+        path = opl_top[iz, iy, ix] - origin[2] * n_med[0] + partial * (n_med[lbl] + dn[iz, iy, ix])
+        att = att_top[iz, iy, ix] * math.exp(-0.5 * partial * (mu_a[lbl] + mu_s[lbl]))
+    else:
+        path, att = point_path(x, y, z, axis, depth, labels, n_med, dn, mu_a, mu_s, dz, dy, dx, xmin, ymin)
+    _accumulate_phasor(
+        re,
+        im,
+        scale * weight * att * att,
+        2 * path,
+        2 * gouy_phase(depth, focus, zr),
+        k,
+        k0,
+        dk,
+        linear,
+        _rolloff_scalar(path, rolloff),
+        half_span,
+    )
+
+
 @njit(parallel=True, cache=True)
 def _trace_bscan_kernel(
     # Beam & scan coordinates
-    det_x_arr: np.ndarray,
-    det_y: float,
-    t_aline_arr: np.ndarray,
-    t_mid: float,
-    dx_motion_arr: np.ndarray,
-    dy_motion_arr: np.ndarray,
-    dz_motion_arr: np.ndarray,
+    origins: np.ndarray,
+    bases: np.ndarray,
     pupil_x: np.ndarray,
     pupil_y: np.ndarray,
     w0: float,
@@ -203,16 +285,19 @@ def _trace_bscan_kernel(
     stat_offsets: np.ndarray,
     stat_pos: np.ndarray,
     stat_amp: np.ndarray,
-    dyn_offsets: np.ndarray,
+    collision_ids: np.ndarray,
     dyn_pos: np.ndarray,
-    dyn_vel: np.ndarray,
+    dyn_displacements: np.ndarray,
     dyn_amp: np.ndarray,
+    half_spans: np.ndarray,
+    fixed_envelope: bool,
     # Engine settings
     max_order: int,
     include_fresnel: bool,
     ss_gain: float,
     ms_gain: float,
     interface_gain: float,
+    interface_rms_um: float,
     photon_seeds: np.ndarray,
     failed: np.ndarray,
     # Outputs (N_x, N_k)
@@ -235,7 +320,7 @@ def _trace_bscan_kernel(
          backscatter with proper solid-angle scaling for authentic MS tails below vessels.
     """
     nz, ny, nx = labels.shape
-    n_alines = det_x_arr.shape[0]
+    n_alines = len(origins)
     n_photons = pupil_x.shape[0]
     inv_sqrt_n = 1.0 / math.sqrt(float(n_photons))
     n_bg = n_med[0]
@@ -256,14 +341,12 @@ def _trace_bscan_kernel(
             break
 
     for a in prange(n_alines):
-        det_x = det_x_arr[a]
-        dt_mid = t_aline_arr[a] - t_mid
-        mdx = dx_motion_arr[a]
-        mdy = dy_motion_arr[a]
-        mdz = dz_motion_arr[a]
-        beam_x = det_x - mdx
-        beam_y = det_y - mdy
-        motion_opl_offset = 2.0 * n_bg * mdz
+        origin = origins[a]
+        basis = bases[a]
+        axis = basis[2]
+        aligned = axis[2] > 0 and abs(axis[0]) + abs(axis[1]) < 1e-14
+        beam_x, beam_y = origin[0], origin[1]
+        motion_opl_offset = -2 * n_bg * origin[2]
 
         n_k = k_axis.shape[0]
         acc_ss_re = np.zeros(n_k, dtype=np.float64)
@@ -271,138 +354,195 @@ def _trace_bscan_kernel(
         acc_ms_re = np.zeros(n_k, dtype=np.float64)
         acc_ms_im = np.zeros(n_k, dtype=np.float64)
 
-        # --- Pass 1: Analytical Gaussian-Beam Coherent Single-Scattering (SS) ---
-        # Integrates every static & dynamic scatterer inside the 2D confocal focal PSF
-        # once per A-line (exact continuous position -> authentic dense Rayleigh speckle & Doppler).
-        opl_b = 0.5 * motion_opl_offset
-        weight_b = 1.0
-        prev_lbl = 0
-        prev_n = n_bg
-        ix_c = int(math.floor((beam_x - x_min) / dx))
-        iy_c = int(math.floor((beam_y - y_min) / dy))
-        d_scale = ss_scale[blood_lbl]
+        # Central-ray interfaces and truth share the same layer intersections.
+        if include_fresnel and interface_gain > 0:
+            profile = ray_profile(origin, axis, labels, n_med, dn, dz, dy, dx, x_min, y_min)
+            prev_lbl, prev_n, transmission = 0, n_bg, 1.0
+            for j in range(len(profile)):
+                depth, length, path, index = profile[j, 0], profile[j, 1], profile[j, 2], profile[j, 3]
+                lbl = int(profile[j, 4])
+                if lbl != prev_lbl and abs(index - prev_n) > 1e-4:
+                    r_f = (prev_n - index) / (prev_n + index)
+                    coupling = confocal_coupling_weight(0.0, 0.0, depth, z_focus, w0, z_r, 1.0, cos_accept)
+                    _accumulate_phasor(
+                        acc_ss_re,
+                        acc_ss_im,
+                        interface_gain * transmission * r_f * coupling,
+                        2 * path,
+                        2 * gouy_phase(depth, z_focus, z_r),
+                        k_axis,
+                        k0,
+                        dk,
+                        is_k_linear,
+                        _rolloff_scalar(path, rolloff_db_per_mm),
+                        0.0,
+                        2.0 * prev_n * interface_rms_um,
+                    )
+                    # Roughness reduces the coherent return. Transmission
+                    # depends on total reflected power, including diffuse loss.
+                    transmission *= 1 - r_f * r_f
+                transmission *= math.exp(-length * (mu_a[lbl] + mu_s[lbl]))
+                prev_lbl, prev_n = lbl, index
 
+        # Use a conservative projected beam footprint to query the original CSR slabs.
         for iz in range(nz):
-            z_top = iz * dz
-            z_bot = (iz + 1) * dz
-            in_col = 0 <= ix_c < nx and 0 <= iy_c < ny
-            lbl_c = labels[iz, iy_c, ix_c] if in_col else 0
-            n_cur = n_med[lbl_c] + dn[iz, iy_c, ix_c] if in_col else n_bg
-            mu_t_cur = mu_a[lbl_c] + mu_s[lbl_c]
-
-            # Fresnel specular reflection at refractive-index interface
-            if include_fresnel and lbl_c != prev_lbl and abs(n_cur - prev_n) > 1e-4:
-                r_f = (prev_n - n_cur) / (prev_n + n_cur)
-                w_conf = confocal_coupling_weight(0.0, 0.0, z_top, z_focus, w0, z_r, 1.0, cos_accept)
-                amp_f = interface_gain * weight_b * weight_b * r_f * w_conf
-                phi_gf = 2.0 * gouy_phase(z_top, z_focus, z_r)
-                opl_rtf = 2.0 * opl_b
-                ro_f = _rolloff_scalar(0.5 * opl_rtf, rolloff_db_per_mm)
-                _accumulate_phasor(
-                    acc_ss_re, acc_ss_im, amp_f, opl_rtf, phi_gf, k_axis, k0, dk, is_k_linear, ro_f
+            top = iz * dz
+            if abs(axis[2]) > 1e-8:
+                z0 = (top - origin[2]) / axis[2]
+                z1 = (top + dz - origin[2]) / axis[2]
+                center = 0.5 * (z0 + z1)
+                bx, by = beam_x + center * axis[0], beam_y + center * axis[1]
+                if aligned:
+                    radius = 2.2 * max(
+                        beam_waist_at_z(top if fixed_envelope else z0, z_focus, w0, z_r),
+                        beam_waist_at_z(top + dz if fixed_envelope else z1, z_focus, w0, z_r),
+                    )
+                else:
+                    # Project a cylinder enclosing the beam throughout the volume.
+                    far = abs(origin[0] - x_min) + abs(origin[1] - y_min) + abs(origin[2]) + nx * dx + ny * dy + nz * dz
+                    radius = (2.2 * beam_waist_at_z(-far, z_focus, w0, z_r) + dz) / abs(axis[2])
+                ix0, ix1 = (
+                    max(0, int(math.floor((bx - x_min - radius) / dx))),
+                    min(nx, int(math.floor((bx - x_min + radius) / dx)) + 1),
                 )
-                weight_b *= math.sqrt(max(1.0 - r_f * r_f, 0.0))
-
-            prev_lbl = lbl_c
-            prev_n = n_cur
-
-            # 2D Gaussian confocal PSF integration across depth slab [z_top, z_bot)
-            # Search conservatively, then evaluate the PSF at each continuous
-            # particle depth so grid refinement does not move the beam waist.
-            w_z = max(beam_waist_at_z(z_top, z_focus, w0, z_r), beam_waist_at_z(z_bot, z_focus, w0, z_r))
-            r_search = 2.2 * w_z
-            r_search2 = r_search * r_search
-            rad_x = int(math.ceil(r_search / dx))
-            rad_y = int(math.ceil(r_search / dy))
-            ix0 = max(0, ix_c - rad_x)
-            ix1 = min(nx - 1, ix_c + rad_x)
-            iy0 = max(0, iy_c - rad_y)
-            iy1 = min(ny - 1, iy_c + rad_y)
-            dz0 = max(0, iz - 1)
-            dz1 = min(nz - 1, iz + 1)
-
-            for niy in range(iy0, iy1 + 1):
-                base_row = (iz * ny + niy) * nx
-                for nix in range(ix0, ix1 + 1):
-                    v_lin = base_row + nix
-                    v_lbl = labels[iz, niy, nix]
-                    col_opl = opl_top[iz, niy, nix] + 0.5 * motion_opl_offset
-                    col_att = att_top[iz, niy, nix]
-                    # Static tissue scatterers
-                    if v_lbl != 0 and (not is_dyn_mat[v_lbl]) and mu_s[v_lbl] > 0.0 and r_eff[v_lbl] > 0.0:
-                        s_scale = ss_scale[v_lbl]
-                        n_v = n_med[v_lbl] + dn[iz, niy, nix]
-                        mu_t_v = mu_a[v_lbl] + mu_s[v_lbl]
-                        start = stat_offsets[v_lin]
-                        end = stat_offsets[v_lin + 1]
-                        for sp in range(start, end):
-                            dx_p = stat_pos[sp, 0] - beam_x
-                            dy_p = stat_pos[sp, 1] - beam_y
-                            d2 = dx_p * dx_p + dy_p * dy_p
-                            if d2 > r_search2:
-                                continue
-                            pz = stat_pos[sp, 2]
-                            beam_w = _ss_beam_weight(d2, pz, z_focus, w0, z_r)
-                            dz_in = pz - z_top
-                            opl_rt = 2.0 * (col_opl + dz_in * n_v)
-                            att_in = col_att * math.exp(-0.5 * mu_t_v * dz_in)
-                            amp = s_scale * stat_amp[sp] * beam_w * att_in * att_in
-                            phi_g = 2.0 * gouy_phase(pz, z_focus, z_r)
-                            ro = _rolloff_scalar(0.5 * opl_rt, rolloff_db_per_mm)
-                            _accumulate_phasor(
-                                acc_ss_re, acc_ss_im, amp, opl_rt, phi_g, k_axis, k0, dk, is_k_linear, ro
-                            )
-
-                    # Dynamic blood scatterers (check neighboring z slabs to catch axial advection)
-                    if d_scale > 0.0 and dyn_pos.shape[0] > 0:
-                        n_b = n_med[blood_lbl] + dn[iz, niy, nix]
-                        mu_t_b = mu_a[blood_lbl] + mu_s[blood_lbl]
-                        for niz in range(dz0, dz1 + 1):
-                            d_lin = (niz * ny + niy) * nx + nix
-                            d_start = dyn_offsets[d_lin]
-                            d_end = dyn_offsets[d_lin + 1]
-                            for dp in range(d_start, d_end):
-                                pz = dyn_pos[dp, 2] + dyn_vel[dp, 2] * dt_mid
-                                if pz < z_top or pz >= z_bot:
-                                    continue
-                                px = dyn_pos[dp, 0] + dyn_vel[dp, 0] * dt_mid
-                                py = dyn_pos[dp, 1] + dyn_vel[dp, 1] * dt_mid
-                                dx_p = px - beam_x
-                                dy_p = py - beam_y
-                                d2 = dx_p * dx_p + dy_p * dy_p
-                                if d2 > r_search2:
-                                    continue
-                                beam_w = _ss_beam_weight(d2, pz, z_focus, w0, z_r)
-                                dz_in = pz - z_top
-                                opl_rt = 2.0 * (col_opl + dz_in * n_b)
-                                att_in = col_att * math.exp(-0.5 * mu_t_b * dz_in)
-                                amp = d_scale * dyn_amp[dp] * beam_w * att_in * att_in
-                                phi_g = 2.0 * gouy_phase(pz, z_focus, z_r)
-                                ro = _rolloff_scalar(0.5 * opl_rt, rolloff_db_per_mm)
-                                _accumulate_phasor(
-                                    acc_ss_re, acc_ss_im, amp, opl_rt, phi_g, k_axis, k0, dk, is_k_linear, ro
-                                )
-
-            opl_b += dz * n_cur
-            if lbl_c != 0:
-                weight_b *= math.exp(-0.5 * mu_t_cur * dz)
+                iy0, iy1 = (
+                    max(0, int(math.floor((by - y_min - radius) / dy))),
+                    min(ny, int(math.floor((by - y_min + radius) / dy)) + 1),
+                )
+            else:
+                ix0, ix1, iy0, iy1 = 0, nx, 0, ny
+            for iy in range(iy0, iy1):
+                for ix in range(ix0, ix1):
+                    v = (iz * ny + iy) * nx + ix
+                    lbl = labels[iz, iy, ix]
+                    if ss_scale[lbl] <= 0.0 or is_dyn_mat[lbl]:
+                        continue
+                    for j in range(stat_offsets[v], stat_offsets[v + 1]):
+                        _score_particle(
+                            stat_pos[j],
+                            stat_amp[j] * ss_scale[lbl],
+                            0.0,
+                            origin,
+                            axis,
+                            aligned,
+                            fixed_envelope,
+                            iz,
+                            iy,
+                            ix,
+                            lbl,
+                            opl_top,
+                            att_top,
+                            labels,
+                            n_med,
+                            dn,
+                            mu_a,
+                            mu_s,
+                            dz,
+                            dy,
+                            dx,
+                            x_min,
+                            y_min,
+                            z_focus,
+                            w0,
+                            z_r,
+                            acc_ss_re,
+                            acc_ss_im,
+                            k_axis,
+                            k0,
+                            dk,
+                            is_k_linear,
+                            rolloff_db_per_mm,
+                        )
+        # Positions already include advection, diffusion and periodic seam crossings.
+        # Query the actual particle voxel at this node, never a stale chunk midpoint.
+        for j in range(dyn_pos.shape[1]):
+            pt = dyn_pos[a, j]
+            ix = int(math.floor((pt[0] - x_min) / dx))
+            iy = int(math.floor((pt[1] - y_min) / dy))
+            iz = int(math.floor(pt[2] / dz))
+            if 0 <= ix < nx and 0 <= iy < ny and 0 <= iz < nz:
+                _score_particle(
+                    pt,
+                    dyn_amp[j] * ss_scale[blood_lbl],
+                    half_spans[j],
+                    origin,
+                    axis,
+                    aligned,
+                    fixed_envelope,
+                    iz,
+                    iy,
+                    ix,
+                    blood_lbl,
+                    opl_top,
+                    att_top,
+                    labels,
+                    n_med,
+                    dn,
+                    mu_a,
+                    mu_s,
+                    dz,
+                    dy,
+                    dx,
+                    x_min,
+                    y_min,
+                    z_focus,
+                    w0,
+                    z_r,
+                    acc_ss_re,
+                    acc_ss_im,
+                    k_axis,
+                    k0,
+                    dk,
+                    is_k_linear,
+                    rolloff_db_per_mm,
+                )
 
         # Pass 2. Each iteration consumes exactly one scattering order.
         if max_order > 1 and ms_gain > 0.0:
             for p in range(n_photons):
                 rng_state = photon_seeds[p]
-                x = beam_x + pupil_x[p]
-                y = beam_y + pupil_y[p]
+                px, py = pupil_x[p], pupil_y[p]
+                tx, ty, tz = gaussian_launch_direction(px, py, 0.0, z_focus, z_r)
+                ux = tx * basis[0, 0] + ty * basis[1, 0] + tz * axis[0]
+                uy = tx * basis[0, 1] + ty * basis[1, 1] + tz * axis[1]
+                uz = tx * basis[0, 2] + ty * basis[1, 2] + tz * axis[2]
+                x = beam_x + px * basis[0, 0] + py * basis[1, 0]
+                y = beam_y + px * basis[0, 1] + py * basis[1, 1]
                 z = 0.0
-                ux, uy, uz = gaussian_launch_direction(pupil_x[p], pupil_y[p], z, z_focus, z_r)
                 weight_m = 1.0
-                # Both exterior legs measured from the same reference plane as SS.
                 opl_m = motion_opl_offset
+                detector_z = 0.0
+                if not aligned or (not fixed_envelope and origin[2] != 0.0):
+                    detector_z = origin[2]
+                    z = detector_z + px * basis[0, 2] + py * basis[1, 2]
+                    entry, exit_at = box_interval((x, y, z), (ux, uy, uz), nx, ny, nz, dx, dy, dz, x_min, y_min)
+                    if entry >= exit_at:
+                        continue
+                    entry += min(1e-9, 0.5 * (exit_at - entry))
+                    x, y, z = x + entry * ux, y + entry * uy, z + entry * uz
+                    opl_m = entry * n_bg
+                running_shift = 0.0
                 for order in range(1, max_order + 1):
                     rng_state, u0 = _rng_next(rng_state)
                     step, path, att, lbl = trace_leg(
-                        x, y, z, ux, uy, uz, math.inf, -math.log(u0),
-                        labels, n_med, dn, mu_a, mu_s, dz, dy, dx, x_min, y_min,
+                        x,
+                        y,
+                        z,
+                        ux,
+                        uy,
+                        uz,
+                        math.inf,
+                        -math.log(u0),
+                        labels,
+                        n_med,
+                        dn,
+                        mu_a,
+                        mu_s,
+                        dz,
+                        dy,
+                        dx,
+                        x_min,
+                        y_min,
                     )
                     if lbl == TRUNCATED:
                         failed[a] = True
@@ -415,19 +555,52 @@ def _trace_bscan_kernel(
                     opl_m += path
                     weight_m *= att
 
+                    # Delay perturbations use local particle displacement only.
+                    # The incoming leg is shared by continuation and NEE, but
+                    # their outgoing directions (and hence phase shifts) differ.
+                    moving = -1
+                    if collision_ids.size and is_dyn_mat[lbl]:
+                        ix = min(nx - 1, max(0, int((x - x_min) / dx)))
+                        iy = min(ny - 1, max(0, int((y - y_min) / dy)))
+                        iz = min(nz - 1, max(0, int(z / dz)))
+                        moving = int(collision_ids[iz, iy, ix])
+                        local_index = n_med[lbl] + dn[iz, iy, ix]
                     if order >= 2:
-                        dx_d, dy_d, dz_d = beam_x - x, beam_y - y, -z
+                        dx_d, dy_d, dz_d = beam_x - x, beam_y - y, detector_z - z
                         dist = math.sqrt(dx_d * dx_d + dy_d * dy_d + dz_d * dz_d)
                         if dist > 0.0:
                             rx, ry, rz = dx_d / dist, dy_d / dist, dz_d / dist
+                            depth = -(dx_d * axis[0] + dy_d * axis[1] + dz_d * axis[2])
+                            radial = math.sqrt(max(0.0, dist * dist - depth * depth))
                             coupling = confocal_coupling_weight(
-                                x - beam_x, y - beam_y, z, z_focus, w0, z_r, -rz, cos_accept
+                                radial, 0.0, depth, z_focus, w0, z_r, depth / dist, cos_accept
                             )
                             if coupling > 1e-8:
+                                # The lab plane can lie inside the transformed box.
+                                # Integrate through the entrance face and reference
+                                # the signed exterior distance to the detector.
+                                leg = nx * dx + ny * dy + nz * dz if detector_z > 0.0 else dist
                                 _, ret_opl, ret_att, status = trace_leg(
-                                    x, y, z, rx, ry, rz, dist, math.inf,
-                                    labels, n_med, dn, mu_a, mu_s, dz, dy, dx, x_min, y_min,
+                                    x,
+                                    y,
+                                    z,
+                                    rx,
+                                    ry,
+                                    rz,
+                                    leg,
+                                    math.inf,
+                                    labels,
+                                    n_med,
+                                    dn,
+                                    mu_a,
+                                    mu_s,
+                                    dz,
+                                    dy,
+                                    dx,
+                                    x_min,
+                                    y_min,
                                 )
+                                ret_opl += (dist - leg) * n_bg
                                 if status == TRUNCATED:
                                     failed[a] = True
                                     break
@@ -437,8 +610,13 @@ def _trace_bscan_kernel(
                                 # Each launch carries 1/N incident power. Sum fields
                                 # with physical path phase and no extra roulette gain.
                                 amp = ms_gain * inv_sqrt_n * weight_m * math.sqrt(probability) * coupling * ret_att
-                                opl_rt = opl_m + ret_opl
-                                phi_g = 2.0 * gouy_phase(z, z_focus, z_r)
+                                shift = running_shift
+                                if moving >= 0:
+                                    shift += motion_opl(
+                                        local_index, ux, uy, uz, rx, ry, rz, dyn_displacements[a, moving]
+                                    )
+                                opl_rt = opl_m + ret_opl + shift
+                                phi_g = 2.0 * gouy_phase(depth, z_focus, z_r)
                                 ro = _rolloff_scalar(0.5 * opl_rt, rolloff_db_per_mm)
                                 _accumulate_phasor(
                                     acc_ms_re, acc_ms_im, amp, opl_rt, phi_g, k_axis, k0, dk, is_k_linear, ro
@@ -450,8 +628,13 @@ def _trace_bscan_kernel(
                     rng_state, u3 = _rng_next(rng_state)
                     tt = tt_params[lbl]
                     cost = tt_sample_cos_theta(u1, u2, tt[0], tt[1], tt[2], tt[3], tt[4])
-                    ux, uy, uz = _spin_direction(ux, uy, uz, cost, 2.0 * math.pi * u3)
+                    vx, vy, vz = _spin_direction(ux, uy, uz, cost, 2.0 * math.pi * u3)
+                    if moving >= 0:
+                        running_shift += motion_opl(local_index, ux, uy, uz, vx, vy, vz, dyn_displacements[a, moving])
+                    ux, uy, uz = vx, vy, vz
 
+        if not np.isfinite(acc_ss_re).all():
+            failed[a] = True
         for m in range(n_k):
             out_ss_re[a, m] = acc_ss_re[m]
             out_ss_im[a, m] = acc_ss_im[m]
@@ -464,7 +647,18 @@ def _trace_bscan_kernel(
 class FullWaveMCEngine:
     """Particle-fixed Full-Wave Monte Carlo simulator with Confocal NEE."""
 
-    def __init__(self, config: SimulationConfig, phantom: Phantom3D | None = None) -> None:
+    def __init__(
+        self,
+        config: SimulationConfig,
+        phantom: Phantom3D | None = None,
+        *,
+        pose_fn: PoseFunction | None = None,
+        trajectory: MotionTrajectory | None = None,
+    ) -> None:
+        if trajectory is not None and pose_fn is not None:
+            raise ValueError("Choose a replay trajectory or a pose function")
+        self.trajectory = trajectory
+        self.pose_fn = pose_fn
         self.config = config
         self.phantom = phantom if phantom is not None else build_phantom(config)
         self.spectrum = build_spectrum_grid(config.source)
@@ -486,12 +680,28 @@ class FullWaveMCEngine:
             numba.set_num_threads(cfg.engine.n_threads)
 
         phantom_fov_y = (ph.shape[1] - 1) * float(ph.voxel_size_um[1])
-        traj = generate_motion_trajectory(cfg.optics, cfg.motion, seed=cfg.engine.seed, fov_y_um=phantom_fov_y)
+        traj = self.trajectory or generate_motion_trajectory(
+            cfg.optics,
+            cfg.motion,
+            seed=cfg.engine.seed,
+            fov_y_um=phantom_fov_y,
+            source=cfg.source,
+            pose_fn=self.pose_fn,
+        )
         n_bscan, n_alines = traj.t_s.shape
         n_k = cfg.source.n_k
+        n_nodes = traj.sample_times.shape[-1]
+        if (
+            traj.t_s.shape != (cfg.optics.total_bscans, cfg.optics.effective_n_alines)
+            or traj.weights.shape != ((n_k,) if traj.sweep_right.size else (n_nodes,))
+            or traj.sweep_right.size not in (0, n_k)
+            or traj.sample_times.shape != (n_bscan, n_alines, n_nodes)
+            or traj.sample_poses.shape != (n_bscan, n_alines, n_nodes, 7)
+        ):
+            raise ValueError("Replay dimensions disagree with the scan or spectrum")
 
         # Compute Gaussian beam optics at center wavelength
-        n_ref = float(cfg.tissue.layers[0].n_medium) if cfg.tissue.layers else cfg.tissue.n_background
+        n_ref = float(ph.materials.n_medium[1])
         w0 = cfg.optics.effective_beam_waist_um(cfg.source.center_wavelength_um, n_ref)
         z_r = cfg.optics.rayleigh_range_um(cfg.source.center_wavelength_um, n_ref)
         z_focus = cfg.optics.focal_depth_um
@@ -506,7 +716,6 @@ class FullWaveMCEngine:
         photon_seeds = np.random.SeedSequence([cfg.engine.seed, 0x4D53]).generate_state(
             cfg.engine.n_photons_per_aline, dtype=np.uint64
         )
-        failed = np.zeros(n_alines, dtype=np.bool_)
 
         # Build static CSR spatial hash once for the entire volume
         if progress_cb:
@@ -529,92 +738,77 @@ class FullWaveMCEngine:
         e_ss_all = np.zeros_like(e_sample) if cfg.engine.separate_ss_ms else None
         e_ms_all = np.zeros_like(e_sample) if cfg.engine.separate_ss_ms else None
 
-        # Pre-allocate per-B-scan float64 buffers (N_x, N_k)
-        buf_all_re = np.empty((n_alines, n_k), dtype=np.float64)
-        buf_all_im = np.empty((n_alines, n_k), dtype=np.float64)
-        buf_ss_re = np.empty((n_alines, n_k), dtype=np.float64)
-        buf_ss_im = np.empty((n_alines, n_k), dtype=np.float64)
-        buf_ms_re = np.empty((n_alines, n_k), dtype=np.float64)
-        buf_ms_im = np.empty((n_alines, n_k), dtype=np.float64)
-
         n_anchors = max(1, cfg.engine.n_anchor_wavelengths)
-        anchor_wl = ph.materials.anchor_wl_um
         det_rng = np.random.default_rng(cfg.engine.seed + 31337)
-        diff_rng = np.random.default_rng(cfg.engine.seed + 7717)
-
-        # Adaptive chunking so dynamic particles stay well inside their 3x3x3 hash neighborhood
-        dt_aline = cfg.optics.dt_aline_s
-        chunk_size = self._compute_chunk_size(ph, n_alines, dt_aline)
-
-        # Cumulative Brownian offset updated once per B-scan (coherent across chunks within a B-scan)
-        n_dyn = ph.scatterers.dyn_pos0_um.shape[0]
-        brownian_offset = np.zeros((n_dyn, 3), dtype=np.float64)
-        prev_t_mid: float | None = None
-
-        n_chunks_per_bscan = max(1, math.ceil(n_alines / chunk_size))
-        total_chunks = max(1, n_bscan * n_anchors * n_chunks_per_bscan)
+        history = ParticleHistory(ph, cfg)
+        half_spans = np.zeros(len(ph.scatterers.dyn_amp))
+        # A single quadrature node cannot resolve phase washout. Integrate
+        # constant axial velocities analytically for a stationary SS-only scan.
+        if (
+            cfg.optics.exposure_s
+            and n_nodes == 1
+            and not traj.sweep_right.size
+            and cfg.optics.beam_motion == "stepped"
+            and cfg.source.balanced_detection
+            and not (cfg.source.detector_mode == "physical" and cfg.source.detector.shot_variance_per_power)
+            and cfg.engine.max_scattering_order == 1
+            and ph.segments
+            and not cfg.flow.diffusion_um2_s
+            and not np.any(ph.scatterers.seg_pulsatility)
+            and not np.any(traj.poses[..., :3])
+            and not np.any(traj.poses[..., 4:])
+            and not np.any(traj.translation_rate)
+            and not np.any(traj.rotation_rate)
+        ):
+            half_spans = cfg.optics.exposure_s * ph.materials.n_medium[BLOOD_LABEL] * ph.scatterers.dyn_vel_um_s[:, 2]
+        # Bound position and displacement scratch space independently of the number of nodes.
+        per_node = max(1, len(ph.scatterers.dyn_amp) * 48 + n_anchors * n_k * 96)
+        chunk_size = max(1, min(128, (48 << 20) // per_node, n_alines * n_nodes))
+        total_chunks = n_bscan * math.ceil(n_alines * n_nodes / chunk_size)
         done_chunks = 0
         global _JIT_WARMED
 
+        tables = []
+        for ia in range(n_anchors):
+            if n_anchors == 1:
+                mu_s, r_eff, tt = ph.materials.mu_s_um_inv, ph.materials.r_eff_um, ph.materials.tt_params
+            else:
+                mu_s, r_eff, tt = (
+                    ph.materials.mu_s_anchors[ia],
+                    ph.materials.r_eff_anchors[ia],
+                    ph.materials.tt_anchors[ia],
+                )
+            tables.append((mu_s, r_eff, tt, self._precompute_column_attenuation(ph, mu_s)))
+
+        buffers = [np.empty((chunk_size, n_k), dtype=np.float64) for _ in range(6)]
+        failed = np.zeros(chunk_size, dtype=np.bool_)
         for b in range(n_bscan):
             if cancel_event is not None and cancel_event.is_set():
                 break
-
-            t_row = traj.t_s[b]
-            t_bscan_mid = float(0.5 * (t_row[0] + t_row[-1]))
-            if prev_t_mid is not None and cfg.flow.diffusion_um2_s > 0.0 and n_dyn > 0:
-                dt_br = max(0.0, t_bscan_mid - prev_t_mid)
-                if dt_br > 0.0:
-                    brownian_offset += diff_rng.normal(
-                        0.0, math.sqrt(2.0 * cfg.flow.diffusion_um2_s * dt_br), size=(n_dyn, 3)
-                    )
-            prev_t_mid = t_bscan_mid
-
-            def _run_chunk_set(
-                mu_s_tbl,
-                r_eff_tbl,
-                tt_tbl,
-                *,
-                _b: int = b,
-                _t_row: np.ndarray = t_row,
-                _brownian_offset: np.ndarray = brownian_offset,
-            ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-                nonlocal done_chunks
-                global _JIT_WARMED
-                att_top = self._precompute_column_attenuation(ph, mu_s_tbl)
-                for c_idx, a0 in enumerate(range(0, n_alines, chunk_size), start=1):
-                    if cancel_event is not None and cancel_event.is_set():
-                        break
-                    a1 = min(n_alines, a0 + chunk_size)
-                    if progress_cb and not _JIT_WARMED and done_chunks == 0:
-                        progress_cb(
-                            0.05,
-                            f"Compiling Numba MC kernels (first run) & tracing chunk 1/{total_chunks}...",
-                        )
-                    t_slice = _t_row[a0:a1]
-                    t_chunk_mid = float(0.5 * (t_slice[0] + t_slice[-1]))
-                    dyn_pos, dyn_vel = advance_dynamic_particles(
-                        ph.scatterers, t_chunk_mid, diffusion_um2_s=0.0, rng=None
-                    )
-                    if n_dyn > 0:
-                        dyn_pos = dyn_pos + _brownian_offset
-                    dyn_hash = build_csr_hash(
-                        dyn_pos,
-                        ph.scatterers.dyn_amp,
-                        ph.shape,
-                        ph.voxel_size_um,
-                        ph.x_min_um,
-                        ph.y_min_um,
-                        vel_um_s=dyn_vel,
-                    )
+            nodes = traj.sample_times[b].ravel()
+            origins, bases = beam_frames(
+                traj.sample_x_um.ravel(),
+                traj.scan_y_um[b],
+                traj.sample_poses[b].reshape(-1, 7),
+                np.asarray(cfg.motion.pivot_um),
+            )
+            origins[:, 2] -= ph.z_origin_um
+            integrated = np.zeros((3, n_alines, n_k), dtype=np.complex128)
+            power = np.zeros((n_alines, n_k))
+            for start in range(0, len(nodes), chunk_size):
+                if cancel_event is not None and cancel_event.is_set():
+                    break
+                if progress_cb and not _JIT_WARMED and done_chunks == 0:
+                    progress_cb(0.05, "Compiling Numba transport kernels")
+                stop = min(start + chunk_size, len(nodes))
+                size = stop - start
+                positions, displacements = history.sample(nodes[start:stop])
+                # Evaluate state once, outside the spectral-anchor loop.
+                values = np.empty((3, n_anchors, n_k, size), dtype=np.complex128)
+                for ia, (mu_s, r_eff, tt, att_top) in enumerate(tables):
                     _trace_bscan_kernel(
-                        traj.scan_x_um[a0:a1],
-                        float(traj.scan_y_um[_b]),
-                        t_slice,
-                        t_chunk_mid,
-                        traj.dx_um[_b, a0:a1],
-                        traj.dy_um[_b, a0:a1],
-                        traj.dz_um[_b, a0:a1],
+                        origins[start:stop],
+                        bases[start:stop],
                         pupil_x,
                         pupil_y,
                         float(w0),
@@ -632,83 +826,70 @@ class FullWaveMCEngine:
                         ph.materials.n_medium,
                         ph.dn_field,
                         ph.materials.mu_a_um_inv,
-                        mu_s_tbl,
-                        r_eff_tbl,
-                        tt_tbl,
+                        mu_s,
+                        r_eff,
+                        tt,
                         ph.materials.is_dynamic,
-                        float(ph.voxel_size_um[0]),
-                        float(ph.voxel_size_um[1]),
-                        float(ph.voxel_size_um[2]),
+                        *map(float, ph.voxel_size_um),
                         float(ph.x_min_um),
                         float(ph.y_min_um),
                         static_hash.offsets,
                         static_hash.pos_um,
                         static_hash.amp,
-                        dyn_hash.offsets,
-                        dyn_hash.pos_um,
-                        dyn_hash.vel_um_s,
-                        dyn_hash.amp,
+                        history.ids,
+                        positions,
+                        displacements,
+                        ph.scatterers.dyn_amp,
+                        half_spans,
+                        bool(traj.legacy_translation and ph.z_origin_um == 0.0),
                         int(cfg.engine.max_scattering_order),
                         bool(cfg.engine.include_fresnel_interfaces),
-                        cfg.engine.ss_field_gain,
-                        cfg.engine.ms_field_gain,
-                        cfg.engine.interface_field_gain,
+                        float(cfg.engine.ss_field_gain),
+                        float(cfg.engine.ms_field_gain),
+                        float(cfg.engine.interface_field_gain),
+                        float(cfg.tissue.interface_rms_um),
                         photon_seeds,
-                        failed[a0:a1],
-                        buf_all_re[a0:a1],
-                        buf_all_im[a0:a1],
-                        buf_ss_re[a0:a1],
-                        buf_ss_im[a0:a1],
-                        buf_ms_re[a0:a1],
-                        buf_ms_im[a0:a1],
+                        failed,
+                        *buffers,
                     )
-                    if failed[a0:a1].any():
-                        line = a0 + int(np.argmax(failed[a0:a1]))
-                        raise RuntimeError(f"Truncated MC path at B-scan {_b}, A-line {line}. Discarding partial field.")
+                    if failed[:size].any():
+                        line = (start + int(np.argmax(failed[:size]))) // n_nodes
+                        raise RuntimeError(f"Truncated MC path at B-scan {b}, A-line {line}. Discarding partial field.")
                     _JIT_WARMED = True
-                    done_chunks += 1
-                    if progress_cb:
-                        progress_cb(
-                            0.05 + 0.95 * (done_chunks / total_chunks),
-                            f"Tracing B-scan {_b + 1}/{n_bscan} · chunk {c_idx}/{n_chunks_per_bscan} ({done_chunks}/{total_chunks})",
-                        )
-                return (
-                    (buf_all_re + 1j * buf_all_im).T.copy(),
-                    (buf_ss_re + 1j * buf_ss_im).T.copy(),
-                    (buf_ms_re + 1j * buf_ms_im).T.copy(),
-                )
-
-            if n_anchors == 1:
-                e_b, e_ss_b, e_ms_b = _run_chunk_set(
-                    ph.materials.mu_s_um_inv,
-                    ph.materials.r_eff_um,
-                    ph.materials.tt_params,
-                )
-            else:
-                anchor_e = np.empty((n_anchors, n_k, n_alines), dtype=np.complex128)
-                anchor_ss = np.empty_like(anchor_e)
-                anchor_ms = np.empty_like(anchor_e)
-                for ia in range(n_anchors):
-                    if cancel_event is not None and cancel_event.is_set():
-                        break
-                    ae, ass, ams = _run_chunk_set(
-                        ph.materials.mu_s_anchors[ia],
-                        ph.materials.r_eff_anchors[ia],
-                        ph.materials.tt_anchors[ia],
+                    for j in range(3):
+                        values[j, ia] = (buffers[2 * j][:size] + 1j * buffers[2 * j + 1][:size]).T
+                if n_anchors > 1:
+                    combined = self._interpolate_spectral_anchors(spec.lambda_um, ph.materials.anchor_wl_um, *values)
+                else:
+                    combined = values[:, 0]
+                for j in range(size):
+                    line, node = divmod(start + j, n_nodes)
+                    if traj.sweep_right.size:
+                        # Each k uses at most two adjacent time nodes.
+                        hi = traj.sweep_right
+                        start_k, mid_k, end_k = np.searchsorted(hi, (node, node + 1, node + 2))
+                        for channel in range(3):
+                            spectrum = combined[channel][:, j]
+                            integrated[channel, line, start_k:mid_k] += (
+                                traj.weights[start_k:mid_k] * spectrum[start_k:mid_k]
+                            )
+                            integrated[channel, line, mid_k:end_k] += (1 - traj.weights[mid_k:end_k]) * spectrum[
+                                mid_k:end_k
+                            ]
+                    else:
+                        weight = traj.weights[node]
+                        for channel in range(3):
+                            integrated[channel, line] += weight * combined[channel][:, j]
+                        power[line] += weight * np.abs(combined[0][:, j]) ** 2
+                done_chunks += 1
+                if progress_cb:
+                    progress_cb(
+                        0.05 + 0.95 * done_chunks / total_chunks,
+                        f"Tracing B-scan {b + 1}/{n_bscan} · chunk {done_chunks}/{total_chunks}",
                     )
-                    anchor_e[ia] = ae
-                    anchor_ss[ia] = ass
-                    anchor_ms[ia] = ams
-
-                if cancel_event is not None and cancel_event.is_set():
-                    break
-
-                e_b, e_ss_b, e_ms_b = self._interpolate_spectral_anchors(
-                    spec.lambda_um, anchor_wl, anchor_e, anchor_ss, anchor_ms
-                )
-
             if cancel_event is not None and cancel_event.is_set():
                 break
+            e_b, e_ss_b, e_ms_b = integrated.transpose(0, 2, 1)
 
             # Generate raw interferogram with detector physics & noise
             ig_b = apply_detector_model(
@@ -717,6 +898,7 @@ class FullWaveMCEngine:
                 cfg.source,
                 phase_jitter_rad=traj.phase_jitter_rad[b],
                 rng=det_rng,
+                mean_sample_power=power.T if n_nodes > 1 and not traj.sweep_right.size else None,
             )
 
             e_sample[b] = e_b.astype(np.complex64)
@@ -740,18 +922,13 @@ class FullWaveMCEngine:
             spectrum=spec,
             trajectory=traj,
             elapsed_s=elapsed,
+            ms_max_displacement_um=history.max_displacement_um,
+            ms_warning=(
+                "Dynamic MS uses a short-lag phase approximation. Particle travel exceeds one beam waist."
+                if history.max_displacement_um > w0
+                else ""
+            ),
         )
-
-    @staticmethod
-    def _compute_chunk_size(ph: Phantom3D, n_alines: int, dt_aline: float) -> int:
-        if ph.scatterers.dyn_vel_um_s.shape[0] == 0:
-            return n_alines
-        v_max_um_s = float(np.max(np.linalg.norm(ph.scatterers.dyn_vel_um_s, axis=1)))
-        if v_max_um_s <= 1e-6:
-            return n_alines
-        min_vox = float(min(ph.voxel_size_um))
-        max_half_chunk = int(0.35 * min_vox / max(v_max_um_s * dt_aline, 1e-12))
-        return max(4, min(n_alines, min(32, 2 * max(1, max_half_chunk))))
 
     @staticmethod
     def _precompute_column_opl(ph: Phantom3D) -> np.ndarray:

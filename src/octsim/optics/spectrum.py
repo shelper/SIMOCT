@@ -73,7 +73,11 @@ def rolloff_amplitude(depth_um: float | np.ndarray, rolloff_db_per_mm: float) ->
 def build_spectrum_grid(cfg: SourceConfig) -> SpectrumGrid:
     """Build spectral sampling axes, power spectrum, and dispersion phase from SourceConfig."""
     k_lin = np.linspace(cfg.k_min_rad_um, cfg.k_max_rad_um, cfg.n_k, dtype=np.float64)
-    if cfg.sampling_domain == "k_linear":
+    if cfg.measured_k_rad_um is not None:
+        k_axis = np.asarray(cfg.measured_k_rad_um, dtype=np.float64)
+        lam_axis = 2.0 * math.pi / k_axis
+        is_k_lin = np.array_equal(k_axis, k_lin)
+    elif cfg.sampling_domain == "k_linear":
         k_axis = k_lin.copy()
         lam_axis = 2.0 * math.pi / k_axis
         is_k_lin = True
@@ -85,7 +89,7 @@ def build_spectrum_grid(cfg: SourceConfig) -> SpectrumGrid:
 
     s_k = _spectral_envelope(lam_axis, cfg)
     disp = dispersion_phase(k_axis, cfg.k0_rad_um, cfg.dispersion_beta2_fs2, cfg.dispersion_beta3_fs3)
-    dk_lin = float((cfg.k_max_rad_um - cfg.k_min_rad_um) / max(cfg.n_k - 1, 1))
+    dk_lin = float((k_lin[-1] - k_lin[0]) / max(cfg.n_k - 1, 1))
     return SpectrumGrid(
         k_rad_um=k_axis,
         lambda_um=lam_axis,
