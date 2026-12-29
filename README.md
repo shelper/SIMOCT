@@ -6,12 +6,16 @@ The original MATLAB + ANSI C implementation is preserved intact under [`legacy/`
 
 See [forward calibration and numerical verification](FORWARD_CALIBRATION.md) for detector modes, measured-standard fitting, field gains and the 64-seed grid study.
 
+See [motion, exposure and moving multiple scattering](P1_FORWARD.md) for phantom manifests, six-axis trajectories, optional Blender export, measured sweep timing and replay. Dynamic MS uses a short-lag approximation. The 8 ms particle-reference test shows substantial error.
+
+The five tissue presets use volume scattering with unity field gains. Turn on **Engine → Coherent Fresnel reflections** for explicit sharp interfaces such as planar reflector standards. The [tissue contrast guide](FORWARD_CALIBRATION.md#tissue-contrast-and-smooth-standards) explains the approximations, shadow tests and calibration requirements.
+
 ## Key Features
 
 - **Unified Particle-Fixed Full-Wave Monte Carlo Engine (`Numba` parallel)**:
   - **Pass 1 — Ballistic coherent single-scattering (SS)**: analytical 2D Gaussian-beam confocal PSF accumulation along the 3D tissue volume with per-column optical path length and Beer-Lambert attenuation (vessel shadowing), Fresnel refractive-index interface reflections, and continuous intra-B-scan particle advection (`r(t_a)`).
   - **Pass 2 — Free-path multiple-scattering (MS)**: true `s = -ln(u)/μ_s` Monte Carlo random walk using Two-Term Gegenbauer (TT) scattering phase functions fitted to exact Mie theory (`miepython` JIT) with solid-angle-weighted confocal next-event estimation (NEE).
-  - **Exact optical phase physics**: accumulates `exp(-1j * k * OPL)` in `float64` (fixing the legacy C code's `-i * sqrt(1 - cos^2)` phase-folding bug), yielding true Doppler phase shifts matching `-4π n v_z Δt / λ₀` to within ~1–3% in vessel cores.
+  - **Optical phase** uses `exp(-1j * k * OPL)` in `float64`. A moving axial point in a homogeneous medium has the Doppler phase shift `-4π n v_z Δt / λ₀`.
   - **Fast CPU execution**: O(1) CSR voxel-to-particle spatial hashing, adaptive dynamic chunking, and stratified low-discrepancy Gaussian pupil launch.
 - **Rich Configurable OCT & Vascular Physics**:
   - Light source: `λ₀`, FWHM bandwidth `Δλ`, spectral shape (`gaussian`, `super_gaussian`, `lorentzian`), `N_k`, `k_linear` (SS-OCT) or `lambda_linear` (SD-OCT), sensitivity roll-off, chromatic dispersion (`β₂`, `β₃`), balanced/unbalanced detection, shot/RIN/thermal noise.
