@@ -8,7 +8,10 @@ from dataclasses import dataclass
 import numpy as np
 
 from octsim.config.schema import ReconConfig, SimulationConfig
-from octsim.phantom.scene import Phantom3D, build_phantom, extract_bscan_ground_truth
+from octsim.motion.artifacts import MotionTrajectory
+from octsim.motion.pose import PoseFunction
+from octsim.motion.truth import phantom_identity, sample_truth
+from octsim.phantom.scene import Phantom3D, build_phantom
 from octsim.recon.oct import reconstruct_complex_field, reconstruct_oct
 from octsim.recon.provider import (
     FlowReconstructionResult,
@@ -58,9 +61,17 @@ class SimulationResult:
     flow_vmax: float | None = None
     flow_provider: str = ""
     elapsed_s: float = 0.0
+    trajectory: MotionTrajectory | None = None
+    phantom_id: str = ""
+    ms_warning: str = ""
+    ms_max_displacement_um: float = 0.0
+    region_ids: dict[int, int] | None = None
+    gt_intrinsic_velocity_mm_s: np.ndarray | None = None
+    e_ss: np.ndarray | None = None
+    e_ms: np.ndarray | None = None
 
     def ground_truth_for_bscan(self, idx: int = 0) -> dict[str, np.ndarray]:
-        return {
+        truth = {
             "tissue_labels": self.gt_tissue_labels[idx],
             "vessel_mask": self.gt_vessel_mask[idx],
             "velocity_mm_s": self.gt_velocity_mm_s[idx],
@@ -68,6 +79,9 @@ class SimulationResult:
             "doppler_angle_deg": self.gt_doppler_angle_deg[idx],
             "expected_phase_shift_rad": self.gt_expected_dphi_rad[idx],
         }
+        if self.gt_intrinsic_velocity_mm_s is not None:
+            truth["intrinsic_velocity_mm_s"] = self.gt_intrinsic_velocity_mm_s[idx]
+        return truth
 
 
 def compute_flow_volume(
@@ -99,7 +113,12 @@ def compute_flow_volume(
     active = create_provider(recon_cfg) if provider is None else provider
     params = dict(recon_cfg.algorithm_params or {})
     motion = "raw" if recon_cfg.motion_corr == "off" else recon_cfg.motion_corr
-    if recon_cfg.flow_method not in {"struct", "sparse", "sparse_vis", "sparse_adaptive"} and not recon_cfg.flow_method.startswith("bm_"):
+    if recon_cfg.flow_method not in {
+        "struct",
+        "sparse",
+        "sparse_vis",
+        "sparse_adaptive",
+    } and not recon_cfg.flow_method.startswith("bm_"):
         params.setdefault("motion", motion)
     try:
         return active.reconstruct_volume(
@@ -121,6 +140,8 @@ def run_simulation(
     config: SimulationConfig,
     phantom: Phantom3D | None = None,
     *,
+    pose_fn: PoseFunction | None = None,
+    trajectory: MotionTrajectory | None = None,
     provider: ReconstructionProvider | None = None,
     require_provider: bool = False,
     progress_cb=None,
@@ -148,7 +169,7 @@ def run_simulation(
     # 0.10 -> 0.80: Full-wave Monte Carlo simulation across all chunks
     from octsim.engines.monte_carlo import FullWaveMCEngine
 
-    engine = FullWaveMCEngine(config, phantom=phantom)
+    engine = FullWaveMCEngine(config, phantom=phantom, pose_fn=pose_fn, trajectory=trajectory)
     out = engine.run(
         progress_cb=lambda f, msg: _report(0.10 + 0.70 * f, msg),
         cancel_event=cancel_event,
@@ -159,9 +180,7 @@ def run_simulation(
 
     # 0.80 -> 0.88: OCT FFT reconstruction (+ optional SS/MS decomposition)
     _report(0.81, "Reconstructing complex OCT & structure...")
-    complex_oct, structure_db, z_opl_um = reconstruct_oct(
-        out.interferogram, config.source, config.recon
-    )
+    complex_oct, structure_db, z_opl_um = reconstruct_oct(out.interferogram, config.source, config.recon)
     ss_db = None
     ms_db = None
     if out.e_ss is not None and out.e_ms is not None:
@@ -178,23 +197,15 @@ def run_simulation(
     gt_lbl = np.zeros((n_b, n_z, n_x), dtype=np.uint8)
     gt_mask = np.zeros((n_b, n_z, n_x), dtype=np.bool_)
     gt_vel = np.zeros((n_b, 3, n_z, n_x), dtype=np.float32)
+    gt_local = np.zeros_like(gt_vel)
     gt_spd = np.zeros((n_b, n_z, n_x), dtype=np.float32)
     gt_ang = np.full((n_b, n_z, n_x), np.nan, dtype=np.float32)
     gt_dphi = np.zeros((n_b, n_z, n_x), dtype=np.float32)
 
     for b in range(n_b):
         _check_cancel()
-        gt_b = extract_bscan_ground_truth(
-            ph,
-            out.trajectory.scan_x_um,
-            float(out.trajectory.scan_y_um[b]),
-            z_opl_um,
-            config.optics.dt_aline_s,
-            config.source.center_wavelength_um,
-            motion_dx_um=out.trajectory.dx_um[b],
-            motion_dy_um=out.trajectory.dy_um[b],
-            motion_dz_um=out.trajectory.dz_um[b],
-        )
+        gt_b = sample_truth(ph, out.trajectory, b, z_opl_um, config)
+        gt_local[b] = gt_b["intrinsic_velocity_mm_s"]
         gt_lbl[b] = gt_b["tissue_labels"]
         gt_mask[b] = gt_b["vessel_mask"]
         gt_vel[b] = gt_b["velocity_mm_s"]
@@ -255,6 +266,14 @@ def run_simulation(
         flow_vmax=flow_res.suggested_vmax if flow_res is not None else None,
         flow_provider=flow_res.provider_id if flow_res is not None else "",
         elapsed_s=total_elapsed,
+        trajectory=out.trajectory,
+        phantom_id=phantom_identity(ph),
+        ms_warning=out.ms_warning,
+        ms_max_displacement_um=out.ms_max_displacement_um,
+        region_ids=ph.region_ids,
+        gt_intrinsic_velocity_mm_s=gt_local,
+        e_ss=out.e_ss,
+        e_ms=out.e_ms,
     )
     msg_done = (
         f"Complete ({n_b} B-scan(s) in {total_elapsed:.2f} s)"

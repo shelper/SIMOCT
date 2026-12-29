@@ -8,6 +8,7 @@ from pathlib import Path
 import numpy as np
 
 from octsim.config.schema import SimulationConfig
+from octsim.motion.artifacts import MotionTrajectory
 from octsim.simulation import (
     SimulationCancelled,
     SimulationResult,
@@ -69,6 +70,21 @@ def save_dataset_h5(result: SimulationResult, path: str | Path) -> Path:
         gt.create_dataset("motion_dz_um", data=result.motion_dz_um)
         gt.create_dataset("phase_jitter_rad", data=result.phase_jitter_rad)
 
+        f.attrs["phantom_id"] = result.phantom_id
+        f.attrs["ms_warning"] = result.ms_warning
+        f.attrs["ms_max_displacement_um"] = result.ms_max_displacement_um
+        f.attrs["region_ids"] = json.dumps(result.region_ids)
+        if result.trajectory is not None:
+            acquisition = f.create_group("acquisition")
+            for key, data in vars(result.trajectory).items():
+                acquisition.create_dataset(key, data=data, compression="gzip" if np.ndim(data) else None)
+        for name, data in (
+            ("gt/intrinsic_velocity_mm_s", result.gt_intrinsic_velocity_mm_s),
+            ("e_ss", result.e_ss),
+            ("e_ms", result.e_ms),
+        ):
+            if data is not None:
+                f.create_dataset(name, data=data, compression="gzip")
         # Save flow_preview only if already computed (never block file save on a remote service)
         if result.flow_volume is not None:
             ds = f.create_dataset("flow_preview", data=result.flow_volume, compression="gzip", compression_opts=3)
@@ -110,7 +126,21 @@ def load_dataset_h5(path: str | Path) -> SimulationResult:
                 flow_vmin = float(ds.attrs["flow_vmin"])
             if "flow_vmax" in ds.attrs:
                 flow_vmax = float(ds.attrs["flow_vmax"])
+        trajectory = (
+            MotionTrajectory(**{k: np.asarray(v) for k, v in f["acquisition"].items()}) if "acquisition" in f else None
+        )
+        regions = json.loads(f.attrs.get("region_ids", "null"))
         return SimulationResult(
+            ms_warning=str(f.attrs.get("ms_warning", "")),
+            ms_max_displacement_um=float(f.attrs.get("ms_max_displacement_um", 0.0)),
+            trajectory=trajectory,
+            phantom_id=str(f.attrs.get("phantom_id", "")),
+            region_ids={int(k): v for k, v in regions.items()} if regions is not None else None,
+            gt_intrinsic_velocity_mm_s=np.asarray(f["gt/intrinsic_velocity_mm_s"])
+            if "gt/intrinsic_velocity_mm_s" in f
+            else None,
+            e_ss=np.asarray(f["e_ss"]) if "e_ss" in f else None,
+            e_ms=np.asarray(f["e_ms"]) if "e_ms" in f else None,
             config=cfg,
             interferogram=np.asarray(f["interferogram"]),
             complex_oct=np.asarray(f["complex_oct"]),
@@ -171,6 +201,15 @@ def save_dataset_npz(result: SimulationResult, path: str | Path) -> Path:
         "motion_dz_um": result.motion_dz_um,
         "phase_jitter_rad": result.phase_jitter_rad,
     }
+    arrays["phantom_id"] = result.phantom_id
+    arrays["ms_warning"] = result.ms_warning
+    arrays["ms_max_displacement_um"] = result.ms_max_displacement_um
+    arrays["region_ids"] = json.dumps(result.region_ids)
+    if result.trajectory is not None:
+        arrays.update({f"acquisition_{k}": v for k, v in vars(result.trajectory).items()})
+    for name in ("gt_intrinsic_velocity_mm_s", "e_ss", "e_ms"):
+        if getattr(result, name) is not None:
+            arrays[name] = getattr(result, name)
     if result.ss_structure_db is not None:
         arrays["ss_structure_db"] = result.ss_structure_db
     if result.ms_structure_db is not None:

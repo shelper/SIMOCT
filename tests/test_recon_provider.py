@@ -549,9 +549,21 @@ def test_live_pimlab_grpc_end_to_end_reconstruction(tmp_path, monkeypatch):
             cfg.engine.include_fresnel_interfaces = False
             cfg.source.snr_db = 45.0
             cfg.recon.provider = "none"
-            res, _ = run_simulation(cfg)
+            cfg.engine.separate_ss_ms = True
+            # P0 advanced diffusion only between B-scans. Keep the original
+            # algorithm thresholds on that same single-frame physical standard.
+            baseline = cfg.model_copy(deep=True)
+            baseline.flow.diffusion_um2_s = 0.0
+            res, phantom = run_simulation(baseline)
             gt = res.ground_truth_for_bscan(0)
             c2d = res.complex_oct[0]
+
+            # P1 also advances Brownian motion within a B-scan. Keep the same
+            # realized scatterers, detector seed and signed velocity truth.
+            moving, _ = run_simulation(cfg, phantom=phantom)
+            np.testing.assert_array_equal(moving.gt_velocity_mm_s, res.gt_velocity_mm_s)
+            np.testing.assert_array_equal(moving.e_ss[..., 0], res.e_ss[..., 0])
+            assert not np.array_equal(moving.complex_oct, res.complex_oct)
 
             # Outsource flow reconstruction to live OCTLAB / PIMLab-2.0 gRPC service
             for alg, min_auc, min_sign in (
@@ -568,6 +580,15 @@ def test_live_pimlab_grpc_end_to_end_reconstruction(tmp_path, monkeypatch):
                 metrics = evaluate_flow_metrics(fres.values, gt, signed=fres.signed)
                 assert metrics["roc_auc"] > min_auc, f"{alg} AUC too low: {metrics}"
                 assert metrics["sign_accuracy"] > min_sign, f"{alg} sign acc too low: {metrics}"
+
+                # Diffusion broadens the Doppler spectrum. Require the reconstructed
+                # signs to agree independently in both strong-flow directions.
+                noisy = prov.reconstruct_bscan(moving.complex_oct[0], algorithm=alg, params={"motion": "common"})
+                assert not noisy.cached
+                for direction in (-1, 1):
+                    core = gt["vessel_mask"] & (direction * gt["expected_phase_shift_rad"] > 0.5)
+                    assert core.sum() > 100
+                    assert np.mean(direction * noisy.values[core] > 0) > 0.90, alg
 
             ramp = np.tile(np.exp(0.2j * np.arange(160)), (32, 1))
             guarded = prov.reconstruct_bscan(ramp, algorithm="psm", params=dict(motion="guard", gap=5, radius=20, pull=3))
