@@ -75,14 +75,15 @@ def build_layered_tissue(
     z_grid = z_coords[:, None, None]
 
     for idx, layer in enumerate(cfg.layers, start=1):
-        if idx > 1 and cfg.surface_roughness_um > 0.0:
+        # An internal surface is shared by the layers on either side.
+        # Perturb it once, before assigning the shallower layer.
+        top_z = cumulative_z
+        bot_z = top_z + float(layer.thickness_um)
+        if idx < len(cfg.layers) and cfg.surface_roughness_um > 0.0:
             undul = generate_surface_heightmap(
                 ny, nx, dy, dx, cfg.surface_roughness_um * 0.7, corr_len * 1.2, rng
             )
-            top_z = cumulative_z + undul
-        else:
-            top_z = cumulative_z
-        bot_z = top_z + float(layer.thickness_um)
+            bot_z = np.maximum(top_z, bot_z + undul)
         mask = (z_grid >= top_z[None, :, :]) & (z_grid < bot_z[None, :, :])
         labels[mask] = np.uint8(idx)
         cumulative_z = bot_z

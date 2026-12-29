@@ -483,6 +483,7 @@ def _rasterize_segments_jit(
     powers: np.ndarray,
     labels: np.ndarray,
     velocity: np.ndarray,
+    segment_ids: np.ndarray,
     dz: float,
     dy: float,
     dx: float,
@@ -577,6 +578,8 @@ def _rasterize_segments_jit(
                         rn = math.sqrt(d2) / r
                         speed = vp * (1.0 - (rn ** pw))
                         labels[iz, iy, ix] = blood_label
+                        if segment_ids.size:
+                            segment_ids[iz, iy, ix] = s
                         velocity[0, iz, iy, ix] = speed * dx_u
                         velocity[1, iz, iy, ix] = speed * dy_u
                         velocity[2, iz, iy, ix] = speed * dz_u
@@ -589,6 +592,7 @@ def rasterize_segments_to_volume(
     voxel_size_um: tuple[float, float, float],
     x_min_um: float,
     y_min_um: float,
+    segment_ids: np.ndarray | None = None,
 ) -> None:
     """In-place rasterization of vessel segments into labeled volume and velocity field."""
     if not segments:
@@ -609,6 +613,7 @@ def rasterize_segments_to_volume(
         powers,
         labels,
         velocity_um_s,
+        segment_ids if segment_ids is not None else np.empty((0, 0, 0), dtype=np.int32),
         float(dz),
         float(dy),
         float(dx),

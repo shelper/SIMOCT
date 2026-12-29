@@ -128,19 +128,19 @@ def load_centerline_json(
     return segments
 
 
-def _load_array(path: Path) -> np.ndarray:
+def _load_array(path: Path, preferred: str = "labels") -> np.ndarray:
     suffix = "".join(path.suffixes).lower()
     if suffix.endswith(".npy"):
         return np.load(path)
     if suffix.endswith(".npz"):
         data = np.load(path)
-        key = "labels" if "labels" in data else ("velocity" if "velocity" in data else data.files[0])
+        key = preferred if preferred in data else ("velocity" if "velocity" in data else data.files[0])
         return data[key]
     if suffix.endswith(".h5") or suffix.endswith(".hdf5"):
         import h5py
 
         with h5py.File(path, "r") as f:
-            for key in ("labels", "volume", "velocity", "gt/tissue_labels"):
+            for key in (preferred, "labels", "volume", "velocity", "gt/tissue_labels"):
                 if key in f:
                     return np.asarray(f[key])
             first_key = next(iter(f.keys()))
@@ -181,7 +181,7 @@ def load_labeled_volume(
 
     vel = None
     if cfg.velocity_path:
-        v_raw = np.asarray(_load_array(Path(cfg.velocity_path)), dtype=np.float32)
+        v_raw = np.asarray(_load_array(Path(cfg.velocity_path), "velocity"), dtype=np.float32)
         if v_raw.shape != (3, *labels.shape):
             raise ValueError(
                 f"Velocity field shape {v_raw.shape} does not match (3, *labels.shape)={(3, *labels.shape)}"

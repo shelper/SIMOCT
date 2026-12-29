@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import numpy as np
 
@@ -14,6 +14,7 @@ from octsim.phantom.importer import (
     load_centerline_swc,
     load_labeled_volume,
 )
+from octsim.phantom.manifest import load_manifest
 from octsim.phantom.tissue import BG_LABEL, BLOOD_LABEL, WALL_LABEL, build_layered_tissue
 from octsim.phantom.vessels import (
     VesselSegment,
@@ -79,6 +80,11 @@ class PhantomPreview:
     y_min_um: float
     segments: list[VesselSegment]
     materials: MaterialTable
+    segment_ids: np.ndarray | None = field(default=None, kw_only=True)
+    z_origin_um: float = field(default=0., kw_only=True)
+    inlet: np.ndarray | None = field(default=None, kw_only=True)
+    outlet: np.ndarray | None = field(default=None, kw_only=True)
+    region_ids: dict[int,int] | None = field(default=None, kw_only=True)
 
     @property
     def shape(self) -> tuple[int, int, int]:
@@ -94,7 +100,7 @@ class PhantomPreview:
 
     @property
     def z_max_um(self) -> float:
-        return self.labels.shape[0] * self.voxel_size_um[0]
+        return self.z_origin_um + self.labels.shape[0] * self.voxel_size_um[0]
 
 
 @dataclass
@@ -424,6 +430,19 @@ def build_phantom_preview(cfg: SimulationConfig, *, rng: np.random.Generator | N
     """Build the exact tissue and vessel volumes without sampling Monte Carlo particles."""
     if rng is None:
         rng = np.random.default_rng(cfg.engine.seed)
+    return _preview(cfg, rng)[0]
+
+
+def _preview(cfg, rng):
+    ext = cfg.flow.external
+    segment_ids = None
+    if ext.enabled and ext.kind == "manifest":
+        cfg, labels, velocity, dn, origin, inlet, outlet, mapping = load_manifest(cfg)
+        return PhantomPreview(
+            labels, velocity, np.zeros_like(dn), dn, cfg.tissue.voxel_size_um,
+            origin[0], origin[1], [], _build_material_table(cfg), z_origin_um=origin[2],
+            inlet=inlet, outlet=outlet, region_ids=mapping,
+        ), cfg
     nz, ny, nx = cfg.tissue.grid_shape
     dz, dy, dx = cfg.tissue.voxel_size_um
     x_min_um = -0.5 * nx * dx
@@ -485,7 +504,10 @@ def build_phantom_preview(cfg: SimulationConfig, *, rng: np.random.Generator | N
                     )
                 )
 
-        rasterize_segments_to_volume(segments, labels, velocity, cfg.tissue.voxel_size_um, x_min_um, y_min_um)
+        if any(seg.pulsatility_amp for seg in segments):
+            segment_ids = np.full(labels.shape, -1, dtype=np.int32)
+        rasterize_segments_to_volume(segments, labels, velocity, cfg.tissue.voxel_size_um,
+                                     x_min_um, y_min_um, segment_ids)
 
     # Zero out refractive index fluctuation inside background air
     dn[labels == BG_LABEL] = 0.0
@@ -499,14 +521,15 @@ def build_phantom_preview(cfg: SimulationConfig, *, rng: np.random.Generator | N
         x_min_um=x_min_um,
         y_min_um=y_min_um,
         segments=segments,
+        segment_ids=segment_ids,
         materials=materials,
-    )
+    ), cfg
 
 
 def build_phantom(cfg: SimulationConfig) -> Phantom3D:
     """Continue the same random stream from geometry through particle sampling."""
     rng = np.random.default_rng(cfg.engine.seed)
-    preview = build_phantom_preview(cfg, rng=rng)
+    preview, cfg = _preview(cfg, rng)
     labels, het = preview.labels, preview.heterogeneity
     segments, velocity = preview.segments, preview.velocity_um_s
     x_min_um, y_min_um = preview.x_min_um, preview.y_min_um
